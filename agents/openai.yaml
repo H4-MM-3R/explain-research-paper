@@ -1,0 +1,3 @@
+interface:
+  display_name: "Explain Research Paper"
+  short_description: "Agent skill to turn research papers into 3Blue1Brown-inspired visual explanations."
