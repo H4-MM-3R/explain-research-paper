@@ -105,7 +105,7 @@ Every event has all of these fields. A value that is not available is null, neve
 
 `cache_validation_ms` is the time to calculate the fingerprint and check the clip. "Avoided work" in the summary is an estimate from earlier render times, not a measured saving.
 
-`cache_config` is the setting of Manim's own cache: `enabled` or `disabled`. `manim_cached_animations` counts the reuse messages in Manim's log. CPU use, memory use and token counts are not recorded.
+`cache_config` is the setting of Manim's own cache: `enabled` or `disabled`. `cache_config_reason` is `default` (off), `requested` (`--manim-cache`) or `stateful_scene` (requested, but off because of random numbers or `dt` updaters). `manim_cached_animations` counts the reuse messages in Manim's log. CPU use, memory use and token counts are not recorded.
 
 ## Merge
 

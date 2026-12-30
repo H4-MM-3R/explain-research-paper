@@ -249,22 +249,57 @@ class ReuseTest(RenderTestCase):
         self.assertEqual(self.reasons(), {'02': 'forced_render'})
         self.assertIn('Unknown scene 9', self.render('--scene', '9')[1])
 
+    def manim_cache(self):
+        """Return the logged cache configuration and reason of each scene."""
+        return {e['scene_id']: (e['metadata']['cache_config'], e['metadata']['cache_config_reason'])
+                for e in self.run_log.events()[0] if e['event'] == 'finish'}
+
     def test_manim_segments_are_kept_only_for_the_same_inputs(self):
         self.scenes(1)
-        self.rendered()
+        self.rendered('--manim-cache')
         segment = self.job / 'media/draft/01/segment'
         segment.write_text('x')
-        self.rendered('--force')
+        self.rendered('--force', '--manim-cache')
         self.assertTrue(segment.exists())
         self.scene('01', 'changed')
-        self.rendered()
+        self.rendered('--manim-cache')
         self.assertFalse(segment.exists())
         segment.write_text('x')
         self.scene('01', 'BROKEN')
-        self.render()
+        self.render('--manim-cache')
         self.scene('01', 'changed')
-        self.assertEqual(self.rendered('--force'), ['01'])
+        self.assertEqual(self.rendered('--force', '--manim-cache'), ['01'])
         self.assertFalse(segment.exists(), 'a failed render can leave partial segments')
+
+    def test_manim_cache_is_off_unless_requested_and_safe(self):
+        self.scenes(1)
+        self.scene('02', imports='f = lambda m, dt: m')
+        self.rendered()
+        self.assertEqual(self.manim_cache(), dict.fromkeys(('01', '02'), ('disabled', 'default')))
+        self.assertIsNone(self.manifest()['01']['draft']['manim_cache'])
+        self.rendered('--force', '--manim-cache')
+        self.assertEqual(self.manim_cache(), {'01': ('enabled', 'requested'), '02': ('disabled', 'stateful_scene')})
+        self.assertIsNone(self.manifest()['02']['draft']['manim_cache'])
+
+    def test_manim_cache_option_does_not_affect_clip_reuse(self):
+        self.scenes(2)
+        self.rendered()
+        self.assertEqual(self.rendered('--manim-cache'), [])
+        self.rendered('--force', '--manim-cache')
+        self.assertEqual(self.rendered(), [])
+        self.scene('01', 'changed')  # Neither setting can reuse the old clip.
+        self.assertEqual(self.rendered('--manim-cache'), ['01'])
+        self.scene('01', 'changed again')
+        self.assertEqual(self.rendered(), ['01'])
+
+    def test_render_without_manim_cache_removes_segments(self):
+        self.scenes(1)
+        self.rendered('--manim-cache')
+        segment = self.job / 'media/draft/01/segment'
+        for options in (['--force'], ['--force', '--manim-cache']):
+            segment.write_text('x')
+            self.rendered(*options)  # After the first one, no segments are known to be complete.
+            self.assertFalse(segment.exists())
 
     def test_manim_command(self):
         mock.patch.stopall()

@@ -392,7 +392,11 @@ class Coordinator:
         """Start Manim through the logging wrapper."""
         scene, media, identity = work['scene'], work['media'], fingerprint(work['inputs'])
         path, class_name = self.scenes[scene]
-        cached = not self.args.no_manim_cache and not work['stateful']
+        # Off by default: it slows down a first render and helps only when the same inputs render again.
+        cached = self.args.manim_cache and not work['stateful']
+        cache_reason = 'requested' if cached else 'stateful_scene' if self.args.manim_cache else 'default'
+        if self.args.manim_cache and not cached:
+            print(f'{scene}: Manim cache is off, because the code uses random numbers or dt updaters', flush=True)
         segments = self.manifest.read()[0].get(scene, {}).get(self.profile, {}).get('manim_cache')
         if not cached or segments != identity:
             # Manim's own cache keys miss some code changes, and a stopped render leaves partial segments.
@@ -409,7 +413,8 @@ class Coordinator:
             [sys.executable, str(SCRIPTS / 'runlog.py'), 'exec', '--run-dir', str(self.run.dir), '--stage', self.stage,
              '--scene', scene, '--profile', self.profile, '--operation-id', work['operation'], '--source', str(path),
              '--output', str(work['output']), '--timeout', str(self.args.timeout), '--meta', f'fingerprint={identity}',
-             '--meta', f'cache_config={"enabled" if cached else "disabled"}', '--meta', 'renderer=cairo', '--', *command],
+             '--meta', f'cache_config={"enabled" if cached else "disabled"}', '--meta', f'cache_config_reason={cache_reason}',
+             '--meta', 'renderer=cairo', '--', *command],
             cwd=self.job, stdin=subprocess.DEVNULL, **({'pass_fds': [work['lock'].fileno()]} if os.name == 'posix' else {}))
 
     def finish(self, work):
@@ -516,7 +521,7 @@ def main(argv=None):
     parser.add_argument('--quality', choices=QUALITIES, help='Manim quality; default: l for draft, h for final')
     parser.add_argument('--jobs', type=runlog.positive(int), default=os.cpu_count() or 1, help='scenes at the same time')
     parser.add_argument('--timeout', type=runlog.positive(float), default=1800, help='seconds for each scene')
-    parser.add_argument('--no-manim-cache', action='store_true', help='pass --disable_caching to Manim')
+    parser.add_argument('--manim-cache', action='store_true', help="use Manim's animation cache for repeated renders of the same inputs")
     parser.add_argument('--no-sandbox', action='store_true', help='only if the whole command already runs in a sandbox')
     parser.add_argument('--merge', metavar='OUTPUT', help='verify the clips of all scenes and join them; do not render')
     args = parser.parse_args(argv)

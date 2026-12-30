@@ -22,7 +22,7 @@ python <skill>/scripts/render.py --job-dir <job> --run-dir <run> --profile final
 | `--quality l\|m\|h\|p\|k` | Manim quality. Default: `l` (480p15) for drafts, `h` (1080p60) for final clips. Use the same value for `--merge`. |
 | `--jobs N` | Scenes at the same time. Default: the number of logical CPUs. |
 | `--timeout S` | Seconds for each scene. Default: 1800. |
-| `--no-manim-cache` | Pass `--disable_caching` to Manim, for debugging and benchmarks |
+| `--manim-cache` | Use Manim's own animation cache. Default: off. See "Manim's own cache". |
 | `--no-sandbox` | Do not start bubblewrap. Use this only if the whole command already runs in a sandbox. |
 
 Exit status: 0 if all requested scenes have valid clips, 1 if a scene failed, 2 if the request is not valid or the merge is refused. An interruption gives 128 + signal number.
@@ -88,9 +88,13 @@ The analysis cannot see:
 
 ## Manim's own cache
 
-Manim can reuse segments of a scene. Its cache keys do not include all code. In tests with Manim 0.22.1, a changed method gave old frames, and a text change gave a clip with a different length than a clean render. A stopped render can also leave incomplete segments.
+This cache is off by default (`--disable_caching`). It is separate from the reuse of complete clips, which is always on.
 
-Therefore segments are kept only for a repeated render of the same inputs after a complete render, for example with `--force` or after a clip was deleted. They are removed before every other render. The cache is off for scenes that use random numbers or `dt` updaters, because skipped frames change their state.
+Manim can reuse segments of a scene, but it must calculate a key for each animation. In four comparisons on three real draft scenes, this made a first render 10% to 28% slower. Its cache keys do not include all code. In tests with Manim 0.22.1, a changed method gave old frames, and a text change gave a clip with a different length than a clean render. A stopped render can also leave incomplete segments.
+
+Therefore `--manim-cache` keeps segments only for a repeated render of the same inputs after a complete render, for example with `--force` or after a clip was deleted. They are removed before every other render. They are also removed by a render without `--manim-cache`. To benefit from the cache, use the option for the first render and for the repeated render.
+
+Even with `--manim-cache`, the cache is off for scenes that use random numbers or `dt` updaters, because skipped frames change their state.
 
 ## Parallel use and limits
 
