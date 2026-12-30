@@ -47,6 +47,7 @@ If the run fails, end it with `--status failed`, then write the summaries. `summ
 | `paper_analysis` | before you read the technical content | concepts, mechanisms, assumptions and evidence are known | lesson planning |
 | `lesson_planning` | before you design the sequence | `lesson.md` is complete | scene code |
 | `scene_generation` | before you write the first scene files | the files are ready to render | rendering |
+| `preflight` | `render.py` checks scene code | its findings are known | rendering |
 | `render_draft`, `render_final` | `render.py` starts Manim | Manim ends | clip checks (`cache_validation_ms`), inspection, merge |
 | `visual_qa` | immediately before you inspect clips or frames | the defects are known | corrections, renders, merge, final validation |
 | `scene_repair` | a defect is known | the corrected files are ready to render | rendering and inspection |
@@ -114,7 +115,7 @@ Every event has all of these fields. A value that is not available is null, neve
 | `timestamp` | string | UTC time, ISO 8601 |
 | `run_id`, `event_id` | string | Unique identifiers |
 | `operation_id` | string/null | Joins a start event and its terminal event. The run itself uses `run`. |
-| `stage` | string | `setup`, `paper_ingestion`, `paper_analysis`, `lesson_planning`, `scene_generation`, `render_draft`, `visual_qa`, `scene_repair`, `render_final`, `merge`, `final_validation`, `run` |
+| `stage` | string | `setup`, `paper_ingestion`, `paper_analysis`, `lesson_planning`, `scene_generation`, `preflight`, `render_draft`, `visual_qa`, `scene_repair`, `render_final`, `merge`, `final_validation`, `run` |
 | `event` | string | `start`, `finish`, `error`, `warning`, `skipped`, `metric` |
 | `scene_id` | string/null | Scene |
 | `attempt` | integer/null | Attempt number for this stage and scene |
@@ -138,6 +139,16 @@ The start event of the run has the environment: versions, operating system, CPU 
 - Render: a `metric` event with `cache_status` `miss`, `cache_miss_reason` and `cache_miss_details`. The start and terminal events of the attempt follow. A second `metric` event with the same `operation_id` has `output_validation` and the number of Manim animations. If the validation fails, the summary counts the render as failed.
 
 The events for a decision, a render and a merge have the requested settings: `effective_resolution`, `effective_fps` and, if used, `quality_preset`. `resolution` and `frame_rate` are the values that FFprobe measured in the output file.
+
+A changed scene also has a `preflight` operation before its render:
+
+- `validation_mode` is `static`, or `runtime` for `--runtime-check`.
+- `preflight_result`, `error_count`, `warning_count`, `diagnostic_codes`, `diagnostics` (at most 20) and `rendering_blocked` give the result. The complete findings are in the attempt log.
+- `api_load_ms` is the time to import Manim. Only the first check of a command has it, and it is part of the time of that check.
+- A failed check is an `error` event with `error_type` `validation_failed`. No render operation follows it.
+- A reused result is a `skipped` event without `elapsed_ms`.
+
+The time of a check is never part of a render. "Manim renders prevented" is a count. The time that a prevented render would have taken is not known.
 
 `cache_validation_ms` is the time to calculate the fingerprint and check the clip. "Avoided work" in the summary is an estimate from earlier render times, not a measured saving.
 

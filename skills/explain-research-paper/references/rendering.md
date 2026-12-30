@@ -29,11 +29,13 @@ python <skill>/scripts/render.py --job-dir <job> --run-dir <run> --profile final
 | `--jobs N` | Scenes at the same time. Default: the number of logical CPUs. |
 | `--timeout S` | Seconds for each scene. Default: 1800. |
 | `--manim-cache` | Use Manim's own animation cache. Default: off. See "Manim's own cache". |
+| `--preflight-only` | Check the code of the scenes and do not render. See `preflight.md`. |
+| `--runtime-check` | With `--preflight-only`: also run the code in the sandbox, without its frames |
 | `--no-sandbox` | Do not start bubblewrap. Use this only if the whole command already runs in a sandbox. |
 
 Do not pipe this command through `tail` or another filter, because the shell then hides its exit status. The complete output of Manim is in the attempt logs.
 
-Exit status: 0 if all requested scenes have valid clips, 1 if a scene failed, 2 if the request is not valid or the merge is refused. An interruption gives 128 + signal number.
+Exit status: 0 if all requested scenes have valid clips, 1 if a scene failed or the preflight blocked it, 2 if the request is not valid or the merge is refused. An interruption gives 128 + signal number.
 
 By default each scene runs in bubblewrap (`bwrap`): no network, no home directory, no environment variables, a read-only job directory, and write access only to its own media directory. If `bwrap` is missing, the command stops. Fonts must be in the system font directories.
 
@@ -97,6 +99,8 @@ A manifest entry is at `scenes.<ID>.<profile>`:
 | `completed_at`, `run_id`, `render_ms` | The render that made the clip |
 | `manim_cache` | Fingerprint for which Manim segments are complete, or null |
 | `last_failure` | Latest failure after the last success |
+
+`scenes.<ID>.preflight` has the fingerprint of the last code check that passed. It never makes a clip valid.
 
 An entry is written immediately after its clip passes validation, so an interrupted run loses only the scenes that were still rendering. A failed render keeps the older clip and its entry. That clip is not used for the new source.
 

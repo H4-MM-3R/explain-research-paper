@@ -82,9 +82,10 @@ Check the video against the paper before relying on it.
 | --- | --- |
 | `skills/explain-research-paper/` | The skill |
 | `├── SKILL.md` | Workflow the agent follows |
-| `├── references/` | Setup notes, quality rules and rendering and logging references, read when needed |
+| `├── references/` | Setup notes, quality rules and rendering, preflight and logging references, read when needed |
 | `├── scripts/video.py` | Helper with `fetch`, `frames`, and `merge` commands (standard library only) |
 | `├── scripts/render.py` | Renders changed scenes and reuses valid clips (standard library only) |
+| `├── scripts/preflight.py` | Checks scene code before a render, with the installed Manim as reference |
 | `├── scripts/runlog.py` | Run logs and timing summaries (standard library only) |
 | `└── agents/openai.yaml` | Display name and description for OpenAI agents |
 | `.claude/skills/` | Link that lets Claude Code find the skill in this repository |

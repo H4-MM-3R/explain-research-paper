@@ -30,7 +30,7 @@ except ImportError:  # Windows
 SCHEMA_VERSION = 1
 SUMMARY_VERSION = 2
 RENDER_STAGES = ('render_draft', 'render_final')
-STAGES = ('setup', 'paper_ingestion', 'paper_analysis', 'lesson_planning', 'scene_generation', 'render_draft',
+STAGES = ('setup', 'paper_ingestion', 'paper_analysis', 'lesson_planning', 'scene_generation', 'preflight', 'render_draft',
           'visual_qa', 'scene_repair', 'render_final', 'merge', 'final_validation', 'run')
 ERROR_TYPES = ('nonzero_exit', 'executable_not_found', 'permission_denied', 'interrupted', 'timeout',
                'python_exception', 'validation_failed', 'unknown')
@@ -687,7 +687,37 @@ def scene_summary(operations, events, scene):
                   final_status=last['status'] if last else None, final_status_stage=last['stage'] if last else None)
     if reused and (not last or parse_time(reused[-1]['timestamp']) > last['begin']):
         result.update(final_status='reused', final_status_stage=reused[-1]['stage'])
+    checks = [op for op in ops if op['stage'] == 'preflight' and op['metadata'].get('rendering_blocked') is not None]
+    if checks and checks[-1]['metadata']['rendering_blocked'] and (not last or checks[-1]['begin'] > last['begin']):
+        result.update(final_status='blocked', final_status_stage='preflight')
     return result
+
+
+def preflight_summary(operations, events):
+    """Count the code checks of render.py. The result of a scene is that of its latest check."""
+    checks = [op for op in operations if op['stage'] == 'preflight' and op['metadata'].get('validation_mode') == 'static']
+    runtime = [op for op in operations if op['stage'] == 'preflight' and op['metadata'].get('validation_mode') == 'runtime']
+    reused = [e for e in events if e['stage'] == 'preflight' and e['event'] == 'skipped']
+    if not (checks or runtime or reused):
+        return None
+    latest = {}
+    for when, scene, result in sorted([(op['begin'], op['scene_id'], op['metadata'].get('preflight_result') or 'incomplete') for op in checks]
+                                      + [(parse_time(e['timestamp']), e['scene_id'], 'passed') for e in reused]):
+        latest[scene] = result
+    timed = [op for op in checks if op['end']]
+    return {
+        'scenes_checked': len(latest), 'passed': sum(r == 'passed' for r in latest.values()),
+        'failed': sum(r == 'failed' for r in latest.values()), 'checks': len(checks), 'reused': len(reused),
+        'failed_checks': sum(op['metadata'].get('preflight_result') == 'failed' for op in checks),
+        'warnings': total(op['metadata'].get('warning_count') for op in checks) or 0,
+        'active_ms': length(union((op['begin'], op['end']) for op in timed)) if timed else None,
+        'aggregate_ms': total(op['elapsed_ms'] for op in checks), 'api_load_ms': total(op['metadata'].get('api_load_ms') for op in checks),
+        'renders_blocked': sum(bool(op['metadata'].get('rendering_blocked')) for op in checks),
+        'runtime_checks': len(runtime), 'runtime_failures': sum(op['status'] in ('failed', 'interrupted') for op in runtime),
+        'runtime_ms': total(op['elapsed_ms'] for op in runtime),
+        'diagnostics': [{**{k: d.get(k) for k in ('scene_id', 'severity', 'code', 'file', 'line', 'object_type', 'symbol')},
+                         'attempt': op['attempt'], 'log_path': op['log_path']}
+                        for op in checks for d in op['metadata'].get('diagnostics') or []]}
 
 
 def cache_summary(operations, events, stage):
@@ -777,6 +807,7 @@ def summarize(run):
             'output_bytes': output.get('output_bytes'), 'output_duration_s': output.get('duration_s'),
             'invalid_records': len(invalid), 'environment': run_op['metadata'] if run_op else {}},
         'stages': stages, 'stage_overlaps': overlaps, 'scenes': scenes, 'merge': merge_summary(operations, steps),
+        'preflight': preflight_summary(operations, events),
         'render_cache': {stage: cache_summary(operations, events, stage) for stage in RENDER_STAGES},
         'bottlenecks': {
             'slowest_draft_scenes': slowest('render_draft'), 'slowest_final_scenes': slowest('render_final'),
@@ -845,6 +876,20 @@ def to_markdown(summary):
                          seconds(s['repair_ms']), shown(s['cache_config'] or s['cache_status']),
                          f"{s['final_status']} ({s['final_status_stage']})" if s['final_status'] else 'Not rendered']
                         for s in summary['scenes']])
+    checks = summary['preflight']
+    if checks:
+        lines += ['## Preflight', '',
+                  f"- Scenes: {checks['scenes_checked']} checked, {checks['passed']} passed, {checks['failed']} failed at the latest check",
+                  f"- Checks: {checks['checks']} done, {checks['failed_checks']} failed, {checks['reused']} earlier results reused, "
+                  f"{checks['warnings']} warning(s)",
+                  f"- Active time: {seconds(checks['active_ms'])}, aggregate work {seconds(checks['aggregate_ms'])}, "
+                  f"of which the import of Manim {seconds(checks['api_load_ms'])}",
+                  f"- Manim renders prevented: {checks['renders_blocked']}"]
+        if checks['runtime_checks']:
+            lines.append(f"- Runtime checks: {checks['runtime_checks']}, {checks['runtime_failures']} failed, {seconds(checks['runtime_ms'])}")
+        lines += [f"- Scene {d['scene_id']} attempt {d['attempt']}: {d['severity']} {d['code']}, {d['file']}:{d['line']}, "
+                  + (f"{d['object_type'] + '.' if d['object_type'] and d['code'] == 'MANIM_UNKNOWN_METHOD' else ''}{d['symbol']}, " if d['symbol'] else '')
+                  + f"log {d['log_path']}" for d in checks['diagnostics']] + ['']
     caches = {stage: c for stage, c in summary['render_cache'].items() if c}
     if caches:
         lines += ['## Clip reuse', '', 'Avoided work is an estimate: the earlier render times of the reused clips.', '']

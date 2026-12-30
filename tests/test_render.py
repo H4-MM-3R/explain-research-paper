@@ -16,6 +16,7 @@ from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent.parent / 'skills' / 'explain-research-paper' / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
+import preflight  # noqa: E402
 import render  # noqa: E402
 import runlog  # noqa: E402
 import video  # noqa: E402
@@ -66,6 +67,10 @@ class RenderTestCase(unittest.TestCase):
             patch = mock.patch.object(target, name, value)
             patch.start()
             self.addCleanup(patch.stop)
+        # The scenes of these tests are not complete Manim scenes. test_preflight.py tests the check.
+        self.check_patch = mock.patch.object(preflight, 'check', return_value=[])
+        self.check_patch.start()
+        self.addCleanup(self.check_patch.stop)
         self.new_run()
 
     def new_run(self):
@@ -256,7 +261,7 @@ class ReuseTest(RenderTestCase):
     def manim_cache(self):
         """Return the logged cache configuration and reason of each scene."""
         return {e['scene_id']: (e['metadata']['cache_config'], e['metadata']['cache_config_reason'])
-                for e in self.run_log.events()[0] if e['event'] == 'finish'}
+                for e in self.run_log.events()[0] if e['event'] == 'finish' and e['stage'] == 'render_draft'}
 
     def test_manim_segments_are_kept_only_for_the_same_inputs(self):
         self.scenes(1)
@@ -358,7 +363,7 @@ class ReliabilityTest(RenderTestCase):
         self.scenes(1)
         self.rendered()
         self.scene('01', 'new')
-        with mock.patch.object(render.Manifest, 'update', side_effect=[None, KeyboardInterrupt]):
+        with mock.patch.object(render.Manifest, 'update', side_effect=[None, None, KeyboardInterrupt]):
             with self.assertRaises(KeyboardInterrupt):
                 self.render()
         self.assertIn('new', self.clip('01').read_text())
@@ -501,7 +506,7 @@ class SettingsTest(RenderTestCase):
     def test_settings_are_logged(self):
         self.scenes(1)
         self.rendered('--quality', 'h', '--fps', '30', profile='final')
-        events = [e for e in self.run_log.events()[0] if e['scene_id'] == '01']
+        events = [e for e in self.run_log.events()[0] if e['scene_id'] == '01' and e['stage'] == 'render_final']
         for event in (events[0], next(e for e in events if e['event'] == 'finish')):
             logged = event['metadata']
             self.assertEqual((logged['effective_resolution'], str(logged['effective_fps']), logged['quality_preset']),

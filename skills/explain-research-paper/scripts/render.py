@@ -14,12 +14,14 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
 
+import preflight
 import runlog
 import video
 
@@ -91,12 +93,15 @@ def discover(job, config):
     for path in sorted((job / 'scenes').glob('*.py')):
         source = path.read_text(encoding='utf-8', errors='replace')
         try:
-            names = [n.name for n in ast.parse(source).body if isinstance(n, ast.ClassDef)]
-        except (SyntaxError, ValueError):  # Let Manim report the error in the log of this scene only.
-            names = re.findall(r'^class\s+(\w+)', source, re.M)
+            classes = [n for n in ast.parse(source).body if isinstance(n, ast.ClassDef)]
+            names = [n.name for n in classes]
+        except (SyntaxError, ValueError):  # The preflight reports the error for this scene only.
+            names, classes = re.findall(r'^class\s+(\w+)', source, re.M), []
         ids = [m[1] for m in (re.fullmatch(SCENE_CLASS, name) for name in names) if m]
-        if not ids and path.name[0].isdigit():
-            raise RenderError(f'{path} has no scene class with a name such as Scene{re.match("[0-9]+", path.name)[0]}')
+        number = re.match(r'(?:s|scene_?)?([0-9]+)', path.name, re.I)
+        # A file such as s07_helpers.py is allowed, but not if it has a scene that would be left out.
+        if not ids and number and (path.name[0].isdigit() or any('Scene' in ast.dump(base) for c in classes for base in c.bases)):
+            raise RenderError(f'{path} has no scene class with a name such as Scene{number[1]}')
         for scene in ids:
             if scene in scenes:
                 raise RenderError(f'Scene {scene} is defined twice: {scenes[scene][0]} and {path}')
@@ -110,15 +115,6 @@ def discover(job, config):
     if sorted(order) != sorted(scenes):
         raise RenderError(f'"order" in scenes.json must list every scene once: {sorted(scenes)}')
     return {s: scenes[s] for s in order}
-
-
-def local_modules(base, dotted):
-    """Return the files that an import of a dotted name can load below base."""
-    found, parts = set(), [p for p in dotted.split('.') if p]
-    for i in range(len(parts) + 1):
-        stem = base.joinpath(*parts[:i])
-        found |= {p for p in ([stem / '__init__.py'] + ([stem.with_name(stem.name + '.py')] if i else [])) if p.is_file()}
-    return found
 
 
 def existing_files(tree, bases):
@@ -153,7 +149,7 @@ def inspect_source(path, job):
         else:
             targets = []
         for base, name in targets:
-            result['modules'] |= local_modules(base, name)
+            result['modules'] |= preflight.local_modules(base, name)
             result['packages'].add(name.split('.')[0])
             result['stateful'] |= 'random' in name.split('.')
             if DYNAMIC_CODE & set(name.split('.')):
@@ -378,6 +374,7 @@ class Coordinator:
         self.config = read_config(self.job)
         self.scenes = discover(self.job, self.config)
         self.manifest = Manifest(self.job)
+        self.manim_api = preflight.ApiLoader(self.job)
 
     def inputs(self, scene):
         path, class_name = self.scenes[scene]
@@ -417,6 +414,75 @@ class Coordinator:
         except BaseException:
             lock.close()
             raise
+
+    def preflight(self, scene, inputs, rendering):
+        """Check the code of one scene without running it. Return True if it can be rendered."""
+        # The result does not depend on the size or frame rate, so the final render reuses the check of the draft.
+        identity = fingerprint({**{k: v for k, v in inputs.items() if k != 'render'}, 'preflight': sha256(preflight.__file__)})
+        metadata = {'validation_mode': 'static', 'fingerprint': identity, 'manim_version': inputs['versions'].get('manim')}
+        entry = self.manifest.read()[0].get(scene, {}).get('preflight', {})
+        if entry.get('fingerprint') == identity and not self.args.force:  # Only passed checks are stored.
+            self.run.append(stage='preflight', event='skipped', status='skipped', scene_id=scene, metadata={
+                **metadata, 'preflight_result': 'passed', 'warning_count': entry.get('warnings'), 'producing_run_id': entry.get('run_id')})
+            return True
+        attempt, log_path, log = self.run.open_log('preflight', scene)
+        base = dict(stage='preflight', scene_id=scene, attempt=attempt, operation_id='op-' + uuid.uuid4().hex[:12],
+                    log_path=log_path.relative_to(self.run.dir).as_posix())
+        self.run.append(event='start', status='running', metadata=metadata, **base)
+        began, loaded = time.monotonic(), self.manim_api.loaded
+
+        def end(**fields):
+            self.run.append(elapsed_ms=round((time.monotonic() - began) * 1000), metadata=metadata, **fields, **base)
+
+        with log:
+            try:
+                findings = preflight.check(self.job, scene, *self.scenes[scene], self.manim_api)
+            except BaseException:
+                end(event='error', status='interrupted', error_type='interrupted')
+                raise
+            log.write(('\n\n'.join(map(preflight.describe, findings)) or 'No findings.').encode() + b'\n')
+        errors = sum(f['severity'] == preflight.ERROR for f in findings)
+        metadata.update(preflight_result='failed' if errors else 'passed', error_count=errors, warning_count=len(findings) - errors,
+                        diagnostic_codes=sorted({f['code'] for f in findings}), diagnostics=findings[:20],
+                        rendering_blocked=bool(errors and rendering),
+                        api_load_ms=self.manim_api.load_ms if self.manim_api.loaded and not loaded else None)
+        if errors:
+            end(event='error', status='failed', error_type='validation_failed')
+            print(f'{scene}: preflight FAILED, {errors} error(s), log {base["log_path"]}', flush=True)
+        else:
+            end(event='finish', status='success')
+            self.manifest.update(scene, 'preflight', lambda _: {
+                'status': 'passed', 'fingerprint': identity, 'warnings': len(findings), 'run_id': self.run.id})
+        for finding in findings:
+            print(preflight.describe(finding), flush=True)
+        return not errors
+
+    def check_only(self):
+        """Check the requested scenes without a render. Do not change any clip."""
+        requested = self.requested()
+        passed = [s for s in requested if self.preflight(s, self.inputs(s)[0], rendering=False)]
+        failed = len(requested) - len(passed)
+        print(f'preflight: {len(requested)} checked, {len(passed)} passed, {failed} failed')
+        if self.args.runtime_check and passed:
+            broken = self.run_all([{'scene': s} for s in passed], self.start_runtime_check, self.finish_runtime_check)
+            print(f'runtime check: {len(passed)} checked, {len(broken)} failed')
+            failed += len(broken)
+        return 1 if failed else 0
+
+    def start_runtime_check(self, work):
+        """Run the scene code in the sandbox. With -s, Manim skips the frames and keeps only the last one."""
+        path, class_name = self.scenes[work['scene']]
+        work['media'] = tempfile.TemporaryDirectory(prefix='preflight-')
+        settings = {**self.settings, 'arguments': [*self.settings['arguments'], '-s']}
+        command = manim_command(self.job, Path(work['media'].name).resolve(), path, class_name, settings, False, not self.args.no_sandbox)
+        work['process'] = subprocess.Popen(
+            [sys.executable, str(SCRIPTS / 'runlog.py'), 'exec', '--run-dir', str(self.run.dir), '--stage', 'preflight',
+             '--scene', work['scene'], '--source', str(path), '--timeout', str(self.args.timeout), '--meta', 'validation_mode=runtime',
+             '--', *command], cwd=self.job, stdin=subprocess.DEVNULL)
+
+    def finish_runtime_check(self, work):
+        work['media'].cleanup()
+        return work['process'].returncode == 0
 
     def start(self, work):
         """Start Manim through the logging wrapper."""
@@ -490,25 +556,40 @@ class Coordinator:
         work['lock'].close()
         return not error
 
-    def render(self):
-        requested = self.args.scene or list(self.scenes)
+    def requested(self):
+        requested = sorted(set(self.args.scene or self.scenes))
         unknown = [s for s in requested if s not in self.scenes]
         if unknown:
             raise RenderError(f'Unknown scene {", ".join(unknown)}. Available: {", ".join(self.scenes)}')
-        waiting, running, failed = [], [], []
+        return requested
+
+    def render(self):
+        requested, work = self.requested(), []
+        # All processes take locks in the same order, so they cannot block each other.
+        for scene in requested:
+            work.append(self.decide(scene))
+        needed = [w for w in work if w]
+        ready = []
+        for w in needed:
+            if self.preflight(w['scene'], w['inputs'], rendering=True):
+                ready.append(w)
+            else:
+                w['lock'].close()
+        failed, blocked = self.run_all(ready, self.start, self.finish), len(needed) - len(ready)
+        print(f'{self.profile}: {len(requested)} requested, {len(requested) - len(needed)} reused, {len(ready)} rendered, {len(failed)} failed'
+              + (f', {blocked} blocked by preflight' if blocked else ''))
+        return 1 if failed or blocked else 0
+
+    def run_all(self, waiting, start, finish):
+        """Run up to --jobs processes at the same time. Return the scenes that failed."""
+        waiting, running, failed = list(waiting), [], []
         try:
-            # All processes take locks in the same order, so they cannot block each other.
-            for scene in sorted(set(requested)):
-                work = self.decide(scene)
-                if work:
-                    waiting.append(work)
-            renders = len(waiting)
             while waiting or running:
                 while waiting and len(running) < self.args.jobs:
                     running.append(waiting.pop(0))
-                    self.start(running[-1])
+                    start(running[-1])
                 for work in [w for w in running if w['process'].poll() is not None]:
-                    if not self.finish(work):
+                    if not finish(work):
                         failed.append(work['scene'])
                     running.remove(work)
                 time.sleep(0.05)
@@ -518,9 +599,7 @@ class Coordinator:
                 process.terminate()
             for process in started:
                 process.wait()
-        total = len(set(requested))
-        print(f'{self.profile}: {total} requested, {total - renders} reused, {renders} rendered, {len(failed)} failed')
-        return 1 if failed else 0
+        return failed
 
     def merge(self, output):
         """Join the final clips only if every scene has a valid clip for its current inputs."""
@@ -555,19 +634,26 @@ def main(argv=None):
     parser.add_argument('--jobs', type=runlog.positive(int), default=os.cpu_count() or 1, help='scenes at the same time')
     parser.add_argument('--timeout', type=runlog.positive(float), default=1800, help='seconds for each scene')
     parser.add_argument('--manim-cache', action='store_true', help="use Manim's animation cache for repeated renders of the same inputs")
+    parser.add_argument('--preflight-only', action='store_true', help='check the scene code and do not render')
+    parser.add_argument('--runtime-check', action='store_true',
+                        help='with --preflight-only: also run the code in the sandbox, without its frames')
     parser.add_argument('--no-sandbox', action='store_true', help='only if the whole command already runs in a sandbox')
     parser.add_argument('--merge', metavar='OUTPUT', help='verify the clips of all scenes and join them; do not render')
     args = parser.parse_args(argv)
     try:
         if args.merge and (args.scene or args.force):
             raise RenderError('--merge always uses all scenes and does not render')
+        if args.merge and args.preflight_only or args.runtime_check and not args.preflight_only:
+            raise RenderError('--preflight-only does not work with --merge, and --runtime-check needs --preflight-only')
         coordinator = Coordinator(args)
         if args.merge:
             return coordinator.merge(Path(args.merge).resolve())
+        if args.preflight_only and not args.runtime_check:
+            return coordinator.check_only()
         if not args.no_sandbox and not shutil.which('bwrap'):
             raise RenderError('bubblewrap (bwrap) is not installed. Install it, or run this command in another sandbox '
                               'and add --no-sandbox.')
-        return coordinator.render()
+        return coordinator.check_only() if args.preflight_only else coordinator.render()
     except (RenderError, runlog.RunlogError) as e:
         print(f'render.py: {e}', file=sys.stderr)
         return 2
