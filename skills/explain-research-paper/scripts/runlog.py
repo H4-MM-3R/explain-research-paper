@@ -109,6 +109,33 @@ def milliseconds(delta):
     return round(delta.total_seconds() * 1000)
 
 
+def lock(f):
+    """Wait for an exclusive lock on an open file. The system releases it when the file is closed."""
+    if fcntl:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        return
+    while True:
+        f.seek(2**31 - 2)  # Windows locks are mandatory, so lock a byte beyond the data.
+        try:
+            return msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+        except OSError:  # Windows stops waiting after 10 seconds.
+            continue
+
+
+@contextlib.contextmanager
+def exclusive(f):
+    lock(f)
+    try:
+        yield
+        f.flush()
+    finally:
+        if fcntl:
+            fcntl.flock(f, fcntl.LOCK_UN)
+        else:
+            f.seek(2**31 - 2)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 class Run:
     def __init__(self, run_dir):
         self.dir = Path(run_dir).resolve()
@@ -133,21 +160,8 @@ class Run:
     @contextlib.contextmanager
     def locked(self):
         """Open the event file with an exclusive lock shared by all writers and readers."""
-        with open(self.events_path, 'a+b') as f:
-            if fcntl:
-                fcntl.flock(f, fcntl.LOCK_EX)
-            else:
-                f.seek(2**31 - 2)  # Windows locks are mandatory, so lock a byte beyond the data.
-                msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                yield f
-                f.flush()
-            finally:
-                if fcntl:
-                    fcntl.flock(f, fcntl.LOCK_UN)
-                else:
-                    f.seek(2**31 - 2)
-                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        with open(self.events_path, 'a+b') as f, exclusive(f):
+            yield f
 
     @staticmethod
     def parse(f):
@@ -344,10 +358,10 @@ def has_traceback(path):
 
 def execute(run, args, command):
     """Run a command, stream its output to a new attempt log and return its exit status."""
-    metadata = input_metadata(args.stage, command, args, run)
+    metadata = {**input_metadata(args.stage, command, args, run), **dict(args.meta)}
     state_before = file_state(args.output)
     attempt, log_path, log = run.open_log(args.stage, args.scene, args.attempt)
-    base = dict(operation_id='op-' + uuid.uuid4().hex[:12], stage=args.stage, scene_id=args.scene, attempt=attempt,
+    base = dict(operation_id=args.operation_id or 'op-' + uuid.uuid4().hex[:12], stage=args.stage, scene_id=args.scene, attempt=attempt,
                 log_path=log_path.relative_to(run.dir).as_posix(), command=clean_command(command, run.job_dir))
     process = exit_code = error_type = message = None
     status = 'failed'
@@ -468,6 +482,8 @@ def collect_operations(events):
                 op['end'] = op['begin'] + timedelta(milliseconds=op['elapsed_ms'])
         elif key in operations and event['event'] == 'metric':
             operations[key]['metadata'] = {**operations[key]['metadata'], **event['metadata']}
+            if event['metadata'].get('output_validation') == 'failed':  # Manim ended normally, but the clip is unusable.
+                operations[key].update(status='failed', error_type='validation_failed')
     return operations
 
 
@@ -502,7 +518,7 @@ def stage_summary(operations, events, stage):
         'interval_ms': milliseconds(max(op['end'] for op in ended) - min(op['begin'] for op in ended)) if ended else None}
 
 
-def scene_summary(operations, scene):
+def scene_summary(operations, events, scene):
     ops = [op for op in operations if op['scene_id'] == scene]
     renders = [op for op in ops if op['stage'] in RENDER_STAGES]
     result = {'scene_id': scene, 'attempts': len(renders),
@@ -513,11 +529,39 @@ def scene_summary(operations, scene):
         result[stage] = {'attempts': len(stage_ops), 'successful_ms': done[-1] if done else None,
                          'all_attempts_ms': total(op['elapsed_ms'] for op in stage_ops)}
     last = renders[-1] if renders else None
+    reused = [e for e in events if e['scene_id'] == scene and e['event'] == 'skipped'
+              and e['metadata'].get('cache_status') == 'hit']
+    result['reused'] = len(reused)
     result.update(repair_ms=total(op['elapsed_ms'] for op in ops if op['stage'] == 'scene_repair'),
                   cache_config=last['metadata'].get('cache_config') if last else None,
                   cache_status=last['metadata'].get('cache_status') if last else None,
                   final_status=last['status'] if last else None, final_status_stage=last['stage'] if last else None)
+    if reused and (not last or parse_time(reused[-1]['timestamp']) > last['begin']):
+        result.update(final_status='reused', final_status_stage=reused[-1]['stage'])
     return result
+
+
+def cache_summary(operations, events, stage):
+    """Count cache decisions of render.py. Only the avoided time is an estimate."""
+    decisions = [e for e in events if e['stage'] == stage and e['metadata'].get('cache_status') in ('hit', 'miss')
+                 and e['event'] in ('skipped', 'metric')]
+    if not decisions:
+        return None
+    hits = [e['metadata'] for e in decisions if e['metadata']['cache_status'] == 'hit']
+    reasons = {}
+    for e in decisions:
+        reason = e['metadata'].get('cache_miss_reason')
+        if reason:
+            reasons[reason] = reasons.get(reason, 0) + 1
+    renders = [op for op in operations if op['stage'] == stage]
+    return {
+        'requested': len(decisions), 'reused': len(hits), 'hit_rate': len(hits) / len(decisions),
+        'renders': len(renders), 'failed_renders': sum(op['status'] in ('failed', 'interrupted') for op in renders),
+        'invalid_entries': sum(n for r, n in reasons.items() if r in (
+            'artifact_missing', 'artifact_invalid', 'unsupported_manifest_version', 'manifest_unreadable')),
+        'miss_reasons': reasons, 'validation_ms': total(e['metadata'].get('cache_validation_ms') for e in decisions),
+        'render_ms': total(op['elapsed_ms'] for op in renders),
+        'estimated_avoided_render_ms': total(h.get('render_ms') for h in hits)}
 
 
 def merge_summary(operations, steps):
@@ -545,7 +589,7 @@ def summarize(run):
     # A nested step runs inside its parent, so only the parent counts in stage and wall times.
     operations = [op for op in recorded if not op['metadata'].get('parent_operation_id')]
     steps = [op for op in recorded if op['metadata'].get('parent_operation_id')]
-    scenes = [scene_summary(operations, s) for s in sorted({e['scene_id'] for e in events if e['scene_id']})]
+    scenes = [scene_summary(operations, events, s) for s in sorted({e['scene_id'] for e in events if e['scene_id']})]
     stages = [stage_summary(operations, events, s) for s in STAGES if s != 'run']
     outputs = [op['metadata'] for op in operations if op['stage'] == 'merge' and op['status'] == 'success']
     output = outputs[-1] if outputs else {}
@@ -575,6 +619,7 @@ def summarize(run):
             'output_bytes': output.get('output_bytes'), 'output_duration_s': output.get('duration_s'),
             'malformed_lines': malformed, 'environment': run_op['metadata'] if run_op else {}},
         'stages': stages, 'scenes': scenes, 'merge': merge_summary(operations, steps),
+        'render_cache': {stage: cache_summary(operations, events, stage) for stage in RENDER_STAGES},
         'bottlenecks': {
             'slowest_draft_scenes': slowest('render_draft'), 'slowest_final_scenes': slowest('render_final'),
             'most_expensive_stages': sorted(
@@ -625,12 +670,22 @@ def to_markdown(summary):
                      str(s['successful']), str(s['failed']), str(s['incomplete'])] for s in summary['stages']])
     if summary['scenes']:
         lines += ['## Scenes', '', 'Render times are for the latest successful attempt.', '']
-        lines += table(['Scene', 'Draft', 'Final', 'Attempts', 'Failed', 'Repair', 'Cache', 'Final status'],
+        lines += table(['Scene', 'Draft', 'Final', 'Attempts', 'Failed', 'Reused', 'Repair', 'Manim cache', 'Final status'],
                        [[s['scene_id'], seconds(s['render_draft']['successful_ms']),
-                         seconds(s['render_final']['successful_ms']), str(s['attempts']), str(s['failed_attempts']),
+                         seconds(s['render_final']['successful_ms']), str(s['attempts']), str(s['failed_attempts']), str(s['reused']),
                          seconds(s['repair_ms']), shown(s['cache_config'] or s['cache_status']),
                          f"{s['final_status']} ({s['final_status_stage']})" if s['final_status'] else 'Not rendered']
                         for s in summary['scenes']])
+    caches = {stage: c for stage, c in summary['render_cache'].items() if c}
+    if caches:
+        lines += ['## Clip reuse', '', 'Avoided work is an estimate: the earlier render times of the reused clips.', '']
+        lines += table(['Stage', 'Requested', 'Reused', 'Hit rate', 'Renders', 'Failed', 'Invalid entries', 'Checks',
+                        'Render work', 'Avoided work (estimate)'],
+                       [[stage, str(c['requested']), str(c['reused']), f"{c['hit_rate']:.0%}", str(c['renders']),
+                         str(c['failed_renders']), str(c['invalid_entries']), seconds(c['validation_ms']),
+                         seconds(c['render_ms']), seconds(c['estimated_avoided_render_ms'])] for stage, c in caches.items()])
+        lines += [f"- {stage} renders because of {reason}: {n}" for stage, c in caches.items()
+                  for reason, n in sorted(c['miss_reasons'].items())] + ['']
     merge = summary['merge']
     if merge:
         def size(value):
@@ -738,13 +793,15 @@ def build_parser():
     finish.add_argument('--error-type', choices=ERROR_TYPES)
     event = add('event', 'record a warning, skipped or metric event')
     event.add_argument('--type', choices=('warning', 'skipped', 'metric'), required=True)
+    execute_ = add('exec', 'run and measure the command after "--"')
     for p in (finish, event):
         p.add_argument('--message')
+    for p in (finish, event, execute_):
         p.add_argument('--meta', type=key_value, action='append', default=[], metavar='KEY=VALUE')
-    execute_ = add('exec', 'run and measure the command after "--"')
     for p in (start, event, execute_):
         p.add_argument('--stage', choices=stages, required=True)
         p.add_argument('--scene', type=scene_id)
+    execute_.add_argument('--operation-id', type=scene_id, help='default: a new ID')
     execute_.add_argument('--attempt', type=positive(int), help='default: the next free number')
     execute_.add_argument('--profile', help='render profile name')
     execute_.add_argument('--source', help='scene source file')

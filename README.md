@@ -9,12 +9,13 @@ Your coding agent reads the paper, plans a lesson with page and equation referen
 - Python and Manim Community (tested with Python 3.12 and Manim 0.22.1)
 - FFmpeg, including `ffprobe`
 - Poppler, for `pdftotext`
+- bubblewrap (Linux), which isolates generated code during renders
 - LaTeX (recommended, for typeset equations)
 
 On Debian or Ubuntu:
 
 ```sh
-sudo apt install ffmpeg poppler-utils build-essential python3-dev python3-venv pkg-config libcairo2-dev libpango1.0-dev
+sudo apt install bubblewrap ffmpeg poppler-utils build-essential python3-dev python3-venv pkg-config libcairo2-dev libpango1.0-dev
 sudo apt install texlive texlive-latex-extra dvisvgm   # optional: LaTeX
 ```
 
@@ -65,12 +66,13 @@ Each job gets its own directory, containing:
 | `explanation.mp4` | The finished video |
 | `lesson.md` | Scene plan with references to the paper |
 | `scenes/` | Editable Manim source |
-| `clips/` | One rendered video per scene |
+| `clips/` | One rendered draft and final video per scene |
+| `logs/` | Timings and render logs of every run |
 | `paper.pdf`, `paper.txt` | The source paper and its extracted text |
 
 ## Safety
 
-The agent runs Python that it generates. The skill tells it to review that code and use a sandbox, but does not provide one. Run it without credentials in the environment and with restricted file and network access.
+The agent runs Python that it generates. The skill tells it to review that code first. On Linux, renders run in bubblewrap without network access, your home directory or your environment variables. On other systems, run the agent in a sandbox without credentials.
 
 Check the video against the paper before relying on it.
 
@@ -80,8 +82,9 @@ Check the video against the paper before relying on it.
 | --- | --- |
 | `skills/explain-research-paper/` | The skill |
 | `├── SKILL.md` | Workflow the agent follows |
-| `├── references/` | Setup notes, quality rules and logging reference, read when needed |
+| `├── references/` | Setup notes, quality rules and rendering and logging references, read when needed |
 | `├── scripts/video.py` | Helper with `fetch`, `frames`, and `merge` commands (standard library only) |
+| `├── scripts/render.py` | Renders changed scenes and reuses valid clips (standard library only) |
 | `├── scripts/runlog.py` | Run logs and timing summaries (standard library only) |
 | `└── agents/openai.yaml` | Display name and description for OpenAI agents |
 | `.claude/skills/` | Link that lets Claude Code find the skill in this repository |

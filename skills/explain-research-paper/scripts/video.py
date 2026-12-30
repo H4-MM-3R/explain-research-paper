@@ -229,14 +229,17 @@ def reencode(clips, infos, root, output, log):
     execute(concat_command(parts, root / 'parts.txt', output, audio), log)
 
 
-def merge(directory, output):
-    """Join the clips in filename order. Copy the streams if possible, otherwise re-encode once."""
+def merge(source, output):
+    """Join the clips of a directory in filename order, or of a JSON list of paths in its order. Copy the streams if possible, otherwise re-encode once."""
     began = time.monotonic()
-    directory, output = directory.resolve(), output.resolve()
-    clips = sorted(directory.glob('*.mp4'))
+    source, output = source.resolve(), output.resolve()
+    if source.is_file():
+        clips = [Path(p) for p in json.loads(source.read_text(encoding='utf-8'))]
+    else:
+        clips = sorted(source.glob('*.mp4'))
     if not clips or output in [p.resolve() for p in clips]:
-        raise MergeError(f'Provide scene clips in a separate directory; found {len(clips)} in {directory}')
-    numbers = [int(c.stem) for c in clips if c.stem.isdecimal()]
+        raise MergeError(f'Provide scene clips in a separate directory; found {len(clips)} in {source}')
+    numbers = [int(c.stem) for c in clips if c.stem.isdecimal() and source.is_dir()]
     missing = sorted(set(range(min(numbers), max(numbers))) - set(numbers)) if numbers else []
     if missing:
         print(f'Warning: no clip for scene number(s) {missing[:20]}', file=sys.stderr)

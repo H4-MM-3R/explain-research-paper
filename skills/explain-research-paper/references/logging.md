@@ -19,18 +19,9 @@ Run it with the same Python that runs Manim, so that it can read the Manim versi
 <runlog> exec --run-dir <run> --stage paper_ingestion -- \
     python <skill>/scripts/video.py fetch <source> <job>
 
-# Render a scene. For a final render, use render_final, -qh and the final paths.
-<runlog> exec --run-dir <run> --stage render_draft --scene 03 --attempt 1 --timeout 1500 \
-    --source scenes/03.py --output draft/03/videos/03/480p15/Scene03.mp4 -- \
-    python -m manim -ql --disable_caching --media_dir draft/03 scenes/03.py Scene03
-
 # Extract frames for inspection.
 <runlog> exec --run-dir <run> --stage visual_qa --scene 03 -- \
     python <skill>/scripts/video.py frames <draft.mp4> <frame-directory>
-
-# Merge the clips.
-<runlog> exec --run-dir <run> --stage merge --input-dir clips --output explanation.mp4 -- \
-    python <skill>/scripts/video.py merge clips explanation.mp4
 
 # Record a fact that is not an operation. Types: warning, skipped, metric.
 <runlog> event --run-dir <run> --type skipped --stage render_draft --scene 02 --message "Clip exists"
@@ -40,17 +31,19 @@ Run it with the same Python that runs Manim, so that it can read the Manim versi
 <runlog> summary --run-dir <run>
 ```
 
+`render.py` starts `exec` itself for each render and for the merge. See `rendering.md`.
+
 If the run fails, end it with `--status failed`, then write the summaries. `summary` also works on a run that did not end. You can run it again at any time.
 
 ### Rules for `exec`
 
-- Put the wrapper outside the sandbox: `<runlog> exec ... -- bwrap ... python -m manim ...`. The sandboxed code then does not need write access to the logs.
-- The wrapper does not use a shell. Pipes, redirections and `&&` do not work in the command. To render scenes in parallel, start one `exec` for each scene.
+- Put the wrapper outside the sandbox. The sandboxed code then does not need write access to the logs.
+- The wrapper does not use a shell. Pipes, redirections and `&&` do not work in the command.
 - Do not redirect the output of the command. The wrapper writes stdout and stderr to the attempt log.
 - Use a new attempt number for each retry. If you omit `--attempt`, the wrapper takes the next free number. It refuses a number that is already used and does not run the command.
-- After a repair, render with `render_draft` or `render_final` again. Use `scene_repair` for the time spent on the code change.
+- Use `scene_repair` for the time spent on a code change, not for the render after it.
 - Use `--timeout` instead of an external `timeout` command. Only `--timeout` is recorded as a timeout.
-- `--source`, `--output` and `--input-dir` add file sizes, video properties and the source hash. They do not change the command.
+- `--source`, `--output`, `--input-dir` and `--meta KEY=VALUE` add data to the log. They do not change the command.
 
 ### Exit status of `exec`
 
@@ -103,7 +96,16 @@ Every event has all of these fields. A value that is not available is null, neve
 
 `finish` and `error` are terminal events. An operation without one is incomplete, and is never counted as successful. `python_exception` means that the command failed and its log contains a Python traceback.
 
-`cache_config` is `disabled` when the command has `--disable_caching`. `cache_status` is always `unknown`, because Manim gives no reliable machine-readable evidence. CPU use, memory use and token counts are not recorded.
+## Clip reuse
+
+`render.py` records one decision for each requested scene:
+
+- Reused clip: a `skipped` event with `cache_status` `hit`, the fingerprint, `clip_path`, `producing_run_id` and the earlier `render_ms`. It has no `elapsed_ms`, because nothing was rendered.
+- Render: a `metric` event with `cache_status` `miss`, `cache_miss_reason` and `cache_miss_details`. The start and terminal events of the attempt follow. A second `metric` event with the same `operation_id` has `output_validation` and the number of Manim animations. If the validation fails, the summary counts the render as failed.
+
+`cache_validation_ms` is the time to calculate the fingerprint and check the clip. "Avoided work" in the summary is an estimate from earlier render times, not a measured saving.
+
+`cache_config` is the setting of Manim's own cache: `enabled` or `disabled`. `manim_cached_animations` counts the reuse messages in Manim's log. CPU use, memory use and token counts are not recorded.
 
 ## Merge
 
@@ -143,4 +145,3 @@ Raw attempt logs are not filtered. They can contain anything that generated code
 - `exec` uses a monotonic clock. `start` and `finish` are separate processes, so they use the system clock. A clock change affects them. If the clock moves back past the start, `elapsed_ms` is null.
 - Manual stages include any time that you wait for the user or for other tools.
 - If the wrapper is killed with SIGKILL or the computer stops, the operation stays incomplete. The output already written is kept, but the command can continue to run.
-- `renderer` is recorded only if the command has `--renderer`.

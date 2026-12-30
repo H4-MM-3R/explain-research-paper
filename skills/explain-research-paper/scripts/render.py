@@ -1,0 +1,543 @@
+"""Render only the scenes whose inputs changed, and reuse valid clips. See references/rendering.md."""
+from __future__ import annotations
+
+import argparse
+import ast
+import contextlib
+import hashlib
+import importlib.metadata
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from fractions import Fraction
+from pathlib import Path
+
+import runlog
+import video
+
+SCHEMA_VERSION = 1
+MANIFEST = 'render-manifest.json'
+SCRIPTS = Path(__file__).resolve().parent
+QUALITIES = {'l': (854, 480, 15), 'm': (1280, 720, 30), 'h': (1920, 1080, 60), 'p': (2560, 1440, 60),
+             'k': (3840, 2160, 60)}
+PROFILES = {'draft': 'l', 'final': 'h'}
+SCENE_CLASS = r'Scene([0-9][A-Za-z0-9_]*)'
+# Generated files are never inputs of a scene.
+GENERATED = {'clips', 'media', 'logs', 'frames', '__pycache__', MANIFEST}
+DYNAMIC_CODE = {'__import__', 'import_module', 'importlib', 'runpy', 'exec', 'eval', 'execfile'}
+FILE_READERS = {'open', 'read_text', 'read_bytes', 'loadtxt', 'genfromtxt', 'fromfile', 'read_csv', 'read_json', 'imread',
+                'SVGMobject', 'ImageMobject', 'add_sound', 'listdir', 'scandir', 'walk', 'glob', 'rglob', 'iterdir'}
+
+
+class RenderError(Exception):
+    """The request cannot be processed."""
+
+
+# --- Scenes and their inputs --------------------------------------------------
+
+def read_config(job):
+    """Read the optional scenes.json: {"order": [scene IDs], "dependencies": {scene ID: [paths]}}."""
+    path = job / 'scenes.json'
+    if not path.exists():
+        return {}
+    try:
+        config = json.loads(path.read_text(encoding='utf-8'))
+        order, dependencies = config.get('order', []), config.get('dependencies', {})
+        if set(config) - {'order', 'dependencies'} or not all(isinstance(s, str) for s in order):
+            raise ValueError('use only "order" and "dependencies", with scene IDs as strings')
+        if not all(isinstance(v, list) for v in dependencies.values()):
+            raise ValueError('"dependencies" needs a list of paths for each scene')
+    except (ValueError, AttributeError) as e:
+        raise RenderError(f'Invalid {path}: {e}') from None
+    return config
+
+
+def discover(job, config):
+    """Return {scene ID: (file, class name)} in assembly order. Class Scene04 has ID 04, in any file."""
+    scenes = {}
+    for path in sorted((job / 'scenes').glob('*.py')):
+        source = path.read_text(encoding='utf-8', errors='replace')
+        try:
+            names = [n.name for n in ast.parse(source).body if isinstance(n, ast.ClassDef)]
+        except (SyntaxError, ValueError):  # Let Manim report the error in the log of this scene only.
+            names = re.findall(r'^class\s+(\w+)', source, re.M)
+        ids = [m[1] for m in (re.fullmatch(SCENE_CLASS, name) for name in names) if m]
+        if not ids and path.name[0].isdigit():
+            raise RenderError(f'{path} has no scene class with a name such as Scene{re.match("[0-9]+", path.name)[0]}')
+        for scene in ids:
+            if scene in scenes:
+                raise RenderError(f'Scene {scene} is defined twice: {scenes[scene][0]} and {path}')
+            scenes[scene] = (path, 'Scene' + scene)
+    if not scenes:
+        raise RenderError(f'No scene classes in {job / "scenes"}')
+    unknown = set(config.get('dependencies', {})) - set(scenes)
+    if unknown:
+        raise RenderError(f'scenes.json has dependencies for unknown scenes: {sorted(unknown)}')
+    order = config.get('order') or sorted(scenes, key=lambda s: (int(re.match('[0-9]+', s)[0]), s))
+    if sorted(order) != sorted(scenes):
+        raise RenderError(f'"order" in scenes.json must list every scene once: {sorted(scenes)}')
+    return {s: scenes[s] for s in order}
+
+
+def local_modules(base, dotted):
+    """Return the files that an import of a dotted name can load below base."""
+    found, parts = set(), [p for p in dotted.split('.') if p]
+    for i in range(len(parts) + 1):
+        stem = base.joinpath(*parts[:i])
+        found |= {p for p in ([stem / '__init__.py'] + ([stem.with_name(stem.name + '.py')] if i else [])) if p.is_file()}
+    return found
+
+
+def existing_files(tree, bases):
+    """Return the local files that string constants name."""
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and 0 < len(node.value) < 500:
+            for base in bases:
+                with contextlib.suppress(OSError, ValueError):
+                    if (base / node.value).is_file():
+                        found.add(base / node.value)
+    return found
+
+
+def inspect_source(path, job):
+    """Find local dependencies with static analysis. Report what it cannot resolve."""
+    result = {'modules': set(), 'files': set(), 'packages': set(), 'uncertain': set(), 'stateful': False}
+    try:
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+    except (SyntaxError, ValueError, OSError):
+        result['uncertain'].add('unreadable source')
+        return result
+    roots, bases = [job / 'scenes', job], [job, job / 'scenes', path.parent]
+    result['files'] = existing_files(tree, bases)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            targets = [(root, alias.name) for alias in node.names for root in roots]
+        elif isinstance(node, ast.ImportFrom):
+            starts = [path.parents[node.level - 1]] if node.level else roots
+            module = node.module or ''
+            targets = [(s, name) for s in starts for name in [module] + [f'{module}.{a.name}' for a in node.names]]
+        else:
+            targets = []
+        for base, name in targets:
+            result['modules'] |= local_modules(base, name)
+            result['packages'].add(name.split('.')[0])
+            result['stateful'] |= 'random' in name.split('.')
+            if DYNAMIC_CODE & set(name.split('.')):
+                result['uncertain'].add(f'dynamic code: {name}')
+        name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else None
+        if name in DYNAMIC_CODE or (name == 'path' and isinstance(node, ast.Attribute)
+                                    and isinstance(node.value, ast.Name) and node.value.id == 'sys'):
+            result['uncertain'].add(f'dynamic code: {name}')
+        if isinstance(node, ast.Call):
+            called = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, 'attr', None)
+            numpy_load = called == 'load' and getattr(getattr(node.func, 'value', None), 'id', None) in ('np', 'numpy')
+            if (called in FILE_READERS or numpy_load) and not existing_files(node, bases):
+                result['uncertain'].add(f'unresolved file: {called}')
+        # Manim skips frames of cached animations, which changes the state of such code.
+        if name in ('random', 'default_rng') or (isinstance(node, ast.arg) and node.arg == 'dt'):
+            result['stateful'] = True
+    result['packages'].discard('')
+    return result
+
+
+def job_files(directory):
+    """Return every file below a directory, without generated and hidden files."""
+    files = set()
+    for root, folders, names in os.walk(directory):
+        folders[:] = [f for f in folders if f not in GENERATED and not f.startswith('.')]
+        files |= {Path(root, n) for n in names if n not in GENERATED and not n.startswith('.')
+                  and not n.endswith(('.pyc', '.mp4'))}
+    return files
+
+
+def package_versions(packages):
+    """Return versions of Manim, its requirements and the packages that a scene imports."""
+    try:
+        requirements = importlib.metadata.requires('manim') or []
+        versions = {'manim': importlib.metadata.version('manim')}
+    except importlib.metadata.PackageNotFoundError:
+        raise RenderError('Manim is not installed for this Python. Run render.py with the Python that runs Manim.') from None
+    for name in {re.match(r'[\w.-]+', r)[0] for r in requirements} | packages:
+        with contextlib.suppress(importlib.metadata.PackageNotFoundError, ValueError):
+            versions[name.lower()] = importlib.metadata.version(name)
+    return {**versions, 'python': '.'.join(platform.python_version_tuple()[:2])}
+
+
+def collect_inputs(job, scene, path, class_name, quality, declared, sandboxed):
+    """Return everything that can change the clip. Equal inputs give an equal fingerprint."""
+    sources, queue = {}, [path]
+    while queue:
+        current = queue.pop()
+        if current not in sources:
+            sources[current] = inspect_source(current, job)
+            queue += sorted(sources[current]['modules'])
+    files = set(sources).union(*(s['files'] for s in sources.values()))
+    uncertain = sorted(set().union(*(s['uncertain'] for s in sources.values())))
+    for name in declared:
+        target = job / name
+        if not target.exists():
+            raise RenderError(f'Scene {scene} declares a missing dependency: {name}')
+        files |= job_files(target) if target.is_dir() else {target}
+    if uncertain:
+        files |= job_files(job)
+    configs = [job / 'manim.cfg', job / 'scenes' / 'manim.cfg']
+    if not sandboxed:  # The sandbox hides the home directory.
+        configs.append(Path.home() / '.config' / 'manim' / 'manim.cfg')
+    files |= {c for c in configs if c.is_file()}
+
+    def label(p):
+        p = Path(os.path.abspath(p))
+        return p.relative_to(job).as_posix() if p.is_relative_to(job) else runlog.clean_text(str(p))
+
+    width, height, fps = QUALITIES[quality]
+    inputs = {
+        'schema_version': SCHEMA_VERSION, 'class_name': class_name, 'source': label(path),
+        'files': {label(p): sha256(p) for p in sorted(files)},
+        'render': {'width': width, 'height': height, 'fps': fps, 'renderer': 'cairo'},
+        'versions': package_versions(set().union(*(s['packages'] for s in sources.values()))),
+        'uncertain': uncertain}
+    return inputs, any(s['stateful'] for s in sources.values())
+
+
+def sha256(path):
+    with open(path, 'rb') as f:
+        digest = hashlib.sha256()
+        for block in iter(lambda: f.read(1 << 20), b''):
+            digest.update(block)
+        return digest.hexdigest()
+
+
+def fingerprint(inputs):
+    return 'sha256:' + hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+# --- Manifest -------------------------------------------------------------------
+
+class Manifest:
+    """State of the reusable clips. It holds {"scenes": {scene ID: {profile: entry}}}."""
+
+    def __init__(self, job):
+        self.path = job / MANIFEST
+
+    def read(self):
+        """Return (scenes, problem). An unusable manifest never gives a cache hit."""
+        try:
+            data = json.loads(self.path.read_text(encoding='utf-8'))
+            if data['schema_version'] != SCHEMA_VERSION:
+                return {}, 'unsupported_manifest_version'
+            if not all(isinstance(e, dict) for s in data['scenes'].values() for e in s.values()):
+                return {}, 'manifest_unreadable'
+            return data['scenes'], None
+        except FileNotFoundError:
+            return {}, None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return {}, 'manifest_unreadable'
+
+    def update(self, scene, profile, change):
+        """Replace one entry with change(entry). The lock is held only for this read and write."""
+        with open(self.path.with_name(f'.{MANIFEST}.lock'), 'a+b') as f, runlog.exclusive(f):
+            scenes, problem = self.read()
+            if problem:  # Keep the unusable file for inspection.
+                os.replace(self.path, self.path.with_name(f'{MANIFEST}.{uuid.uuid4().hex[:8]}.bak'))
+            entries = scenes.setdefault(scene, {})
+            entries[profile] = change(entries.get(profile, {}))
+            runlog.write_atomic(self.path, json.dumps({'schema_version': SCHEMA_VERSION, 'scenes': scenes}, indent=2,
+                                                      sort_keys=True) + '\n')
+
+
+def check_clip(path, render):
+    """Check a clip through its metadata. Return its duration."""
+    if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+        raise video.ValidationError('missing or empty')
+    try:
+        info = video.probe(path)
+        stream = video.stream(info, 'video')
+        size, rate = (stream['width'], stream['height']), Fraction(stream['r_frame_rate'])
+        duration = float(info['format']['duration'])
+    except (subprocess.CalledProcessError, KeyError, TypeError, ValueError, ZeroDivisionError):
+        raise video.ValidationError('not a readable video') from None
+    if (*size, rate) != (render['width'], render['height'], render['fps']):
+        raise video.ValidationError(f'{size[0]}x{size[1]} at {rate} fps is not the requested format')
+    if not duration > 0:
+        raise video.ValidationError('no duration')
+    return duration
+
+
+def changed_inputs(old, new):
+    """Name the inputs that differ and the most specific reason that they support."""
+    if not isinstance(old, dict) or not {'files', 'render', 'versions', 'source'} <= set(old):
+        return 'fingerprint_changed', []
+    files = sorted(k for k in {*old['files'], *new['files']} if old['files'].get(k) != new['files'].get(k))
+    others = [k for k in ('render', 'versions', 'class_name', 'source') if old.get(k) != new.get(k)]
+    if new['source'] in files:
+        reason = 'source_changed'
+    elif files:
+        reason = 'dependency_resolution_uncertain' if new['uncertain'] else 'dependency_changed'
+    else:
+        reason = {'render': 'render_config_changed', 'versions': 'renderer_version_changed'}.get(
+            others[0] if others else None, 'fingerprint_changed')
+    return reason, files + others
+
+
+def lookup(job, manifest, scene, profile, inputs):
+    """Return (entry, None, []) for a reusable clip, otherwise (None, reason, details)."""
+    scenes, problem = manifest.read()
+    entry = scenes.get(scene, {}).get(profile)
+    if problem or not entry:
+        return None, problem or 'no_manifest_entry', []
+    if entry.get('status') != 'success':
+        return None, 'previous_attempt_failed', []
+    if entry.get('fingerprint') != fingerprint(inputs):
+        return (None, *changed_inputs(entry.get('inputs'), inputs))
+    clip = job / 'clips' / profile / f'{scene}.mp4'
+    if not clip.exists():
+        return None, 'artifact_missing', []
+    try:
+        check_clip(clip, inputs['render'])
+        if sha256(clip) != entry.get('clip_sha256'):
+            raise video.ValidationError('content changed after the render')
+    except video.ValidationError as e:
+        return None, 'artifact_invalid', [str(e)]
+    return entry, None, []
+
+
+# --- Rendering --------------------------------------------------------------------
+
+def manim_command(job, media, path, class_name, quality, cached, sandboxed):
+    """Build the Manim command, by default inside bubblewrap without network, home or write access to the job."""
+    command = [sys.executable, '-m', 'manim', 'render', f'-q{quality}', '--progress_bar', 'none',
+               '--media_dir', str(media), *([] if cached else ['--disable_caching']), str(path.relative_to(job)), class_name]
+    # One thread for each scene, because scenes run in parallel. Wide lines keep log messages in one piece.
+    env = {'PYTHONPATH': str(job / 'scenes'), 'PYTHONDONTWRITEBYTECODE': '1', 'OMP_NUM_THREADS': '1',
+           'OPENBLAS_NUM_THREADS': '1', 'COLUMNS': '200'}
+    if not sandboxed:
+        return ['env', *(f'{k}={v}' for k, v in env.items()), *command]
+    env.update(PATH='/usr/bin:/bin', HOME='/tmp', LANG='C.UTF-8')
+    box = ['bwrap', '--unshare-all', '--die-with-parent', '--new-session', '--clearenv']
+    for key, value in env.items():
+        box += ['--setenv', key, value]
+    box += ['--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--ro-bind', '/usr', '/usr']
+    for name in ('bin', 'sbin', 'lib', 'lib64'):
+        root = Path('/', name)
+        if root.is_symlink():
+            box += ['--symlink', os.readlink(root), str(root)]
+        elif root.exists():
+            box += ['--ro-bind', str(root), str(root)]
+    for path_ in ('/etc/fonts', '/etc/alternatives', '/etc/texmf', '/etc/ld.so.cache', '/var/lib/texmf', '/var/cache/fontconfig'):
+        box += ['--ro-bind-try', path_, path_]
+    for prefix in sorted({sys.prefix, sys.base_prefix}):
+        if not Path(prefix).is_relative_to('/usr'):
+            box += ['--ro-bind', prefix, prefix]
+    return [*box, '--ro-bind', str(job), str(job), '--bind', str(media), str(media), '--chdir', str(job), *command]
+
+
+class Coordinator:
+    def __init__(self, args):
+        self.args, self.job = args, Path(args.job_dir).resolve()
+        self.run = runlog.Run(args.run_dir)
+        if self.run.job_dir != self.job:
+            raise RenderError(f'{self.run.dir} is not a run of {self.job}')
+        self.profile, self.stage = args.profile, f'render_{args.profile}'
+        self.quality = args.quality or PROFILES[args.profile]
+        self.config = read_config(self.job)
+        self.scenes = discover(self.job, self.config)
+        self.manifest = Manifest(self.job)
+
+    def inputs(self, scene):
+        path, class_name = self.scenes[scene]
+        declared = self.config.get('dependencies', {}).get(scene, [])
+        return collect_inputs(self.job, scene, path, class_name, self.quality, declared, not self.args.no_sandbox)
+
+    def decide(self, scene):
+        """Record a cache decision. Return None for a reused clip, otherwise the work to do with its lock held."""
+        # The lock covers one scene and profile. A second process waits here and then finds the finished clip.
+        media = self.job / 'media' / self.profile / scene
+        media.mkdir(parents=True, exist_ok=True)
+        lock = open(media.with_name(f'{scene}.lock'), 'a+b')
+        try:
+            runlog.lock(lock)
+            began = time.monotonic()
+            inputs, stateful = self.inputs(scene)
+            entry, reason, details = lookup(self.job, self.manifest, scene, self.profile, inputs)
+            if self.args.force:
+                entry, reason, details = None, 'forced_render', []
+            metadata = {'render_profile': self.profile, 'fingerprint': fingerprint(inputs),
+                        'cache_status': 'hit' if entry else 'miss', 'uncertain_dependencies': inputs['uncertain'],
+                        'cache_validation_ms': round((time.monotonic() - began) * 1000)}
+            if entry:
+                metadata.update({k: entry.get(k) for k in ('clip_path', 'render_ms')}, producing_run_id=entry.get('run_id'))
+                self.run.append(stage=self.stage, event='skipped', status='skipped', scene_id=scene, metadata=metadata)
+                print(f'{scene}: reused {entry["clip_path"]}')
+                lock.close()
+                return None
+            metadata.update(cache_miss_reason=reason, cache_miss_details=details[:20])
+            self.run.append(stage=self.stage, event='metric', scene_id=scene, metadata=metadata)
+            print(f'{scene}: render, {reason}{": " + ", ".join(details[:5]) if details else ""}', flush=True)
+            return {'scene': scene, 'inputs': inputs, 'stateful': stateful, 'media': media, 'lock': lock,
+                    'operation': 'op-' + uuid.uuid4().hex[:12]}
+        except BaseException:
+            lock.close()
+            raise
+
+    def start(self, work):
+        """Start Manim through the logging wrapper."""
+        scene, media, identity = work['scene'], work['media'], fingerprint(work['inputs'])
+        path, class_name = self.scenes[scene]
+        cached = not self.args.no_manim_cache and not work['stateful']
+        segments = self.manifest.read()[0].get(scene, {}).get(self.profile, {}).get('manim_cache')
+        if not cached or segments != identity:
+            # Manim's own cache keys miss some code changes, and a stopped render leaves partial segments.
+            # Therefore segments are reused only for the same inputs after a complete render.
+            shutil.rmtree(media)
+            media.mkdir()
+        self.manifest.update(scene, self.profile, lambda e: {**e, 'manim_cache': None, 'status': e.get('status', 'incomplete')})
+        height, fps = work['inputs']['render']['height'], work['inputs']['render']['fps']
+        work.update(cached=cached, output=media / 'videos' / path.stem / f'{height}p{fps}' / f'{class_name}.mp4')
+        work['output'].unlink(missing_ok=True)
+        command = manim_command(self.job, media, path, class_name, self.quality, cached, not self.args.no_sandbox)
+        # The wrapper inherits the lock, so the scene stays locked if only this process is killed.
+        work['process'] = subprocess.Popen(
+            [sys.executable, str(SCRIPTS / 'runlog.py'), 'exec', '--run-dir', str(self.run.dir), '--stage', self.stage,
+             '--scene', scene, '--profile', self.profile, '--operation-id', work['operation'], '--source', str(path),
+             '--output', str(work['output']), '--timeout', str(self.args.timeout), '--meta', f'fingerprint={identity}',
+             '--meta', f'cache_config={"enabled" if cached else "disabled"}', '--meta', 'renderer=cairo', '--', *command],
+            cwd=self.job, stdin=subprocess.DEVNULL, **({'pass_fds': [work['lock'].fileno()]} if os.name == 'posix' else {}))
+
+    def finish(self, work):
+        """Validate and publish the clip, then record it. Return True on success."""
+        scene, inputs, code = work['scene'], work['inputs'], work['process'].returncode
+        events = [e for e in self.run.events()[0] if e['operation_id'] == work['operation']]
+        ended = next((e for e in events if e['event'] in ('finish', 'error')), None)
+        now = runlog.format_time(datetime.now(timezone.utc))
+        error = None if code == 0 else f'exit code {code}'
+        if not error:
+            metadata, began = {'output_validation': 'passed'}, time.monotonic()
+            log = (self.run.dir / ended['log_path']).read_text(encoding='utf-8', errors='replace')
+            played = re.findall(r'Played (\d+) animations', log)
+            metadata.update(manim_animations=int(played[-1]) if played else None,
+                            manim_cached_animations=len(re.findall(r'Using cached data', log)) if work['cached'] else None)
+            try:
+                duration = check_clip(work['output'], inputs['render'])
+                if fingerprint(self.inputs(scene)[0]) != fingerprint(inputs):
+                    raise video.ValidationError('inputs changed during the render')
+                digest = sha256(work['output'])
+                clip = self.job / 'clips' / self.profile / f'{scene}.mp4'
+                clip.parent.mkdir(parents=True, exist_ok=True)
+                # After a stop between the next two steps, the old hash does not match, so the scene renders again.
+                os.replace(work['output'], clip)
+                entry = {'status': 'success', 'fingerprint': fingerprint(inputs), 'inputs': inputs,
+                         'clip_path': clip.relative_to(self.job).as_posix(), 'clip_sha256': digest,
+                         'duration_seconds': duration, **inputs['render'], 'source_dependencies': sorted(inputs['files']),
+                         'completed_at': now, 'run_id': self.run.id, 'render_ms': ended['elapsed_ms'],
+                         'manim_cache': fingerprint(inputs) if work['cached'] else None}
+                self.manifest.update(scene, self.profile, lambda _: entry)
+                print(f'{scene}: rendered {entry["clip_path"]} in {ended["elapsed_ms"] / 1000:.1f} s', flush=True)
+            except (video.ValidationError, RenderError, OSError) as e:
+                error = f'output validation: {e}'
+                metadata.update(output_validation='failed', validation_error=str(e))
+            metadata['output_validation_ms'] = round((time.monotonic() - began) * 1000)
+            self.run.append(stage=self.stage, event='metric', scene_id=scene, operation_id=work['operation'], metadata=metadata)
+        if error:
+            failure = {'fingerprint': fingerprint(inputs), 'error': error, 'at': now, 'run_id': self.run.id}
+            # An older successful clip stays valid for its own fingerprint.
+            self.manifest.update(scene, self.profile, lambda e: {
+                **e, 'status': 'success' if e.get('status') == 'success' else 'failed', 'last_failure': failure})
+            print(f'{scene}: FAILED, {error}, log {ended["log_path"] if ended else "unknown"}', flush=True)
+        work['lock'].close()
+        return not error
+
+    def render(self):
+        requested = self.args.scene or list(self.scenes)
+        unknown = [s for s in requested if s not in self.scenes]
+        if unknown:
+            raise RenderError(f'Unknown scene {", ".join(unknown)}. Available: {", ".join(self.scenes)}')
+        waiting, running, failed = [], [], []
+        try:
+            # All processes take locks in the same order, so they cannot block each other.
+            for scene in sorted(set(requested)):
+                work = self.decide(scene)
+                if work:
+                    waiting.append(work)
+            renders = len(waiting)
+            while waiting or running:
+                while waiting and len(running) < self.args.jobs:
+                    running.append(waiting.pop(0))
+                    self.start(running[-1])
+                for work in [w for w in running if w['process'].poll() is not None]:
+                    if not self.finish(work):
+                        failed.append(work['scene'])
+                    running.remove(work)
+                time.sleep(0.05)
+        finally:
+            started = [w['process'] for w in running if 'process' in w]
+            for process in started:  # Only after an interruption. The wrapper logs it and stops Manim.
+                process.terminate()
+            for process in started:
+                process.wait()
+        total = len(set(requested))
+        print(f'{self.profile}: {total} requested, {total - renders} reused, {renders} rendered, {len(failed)} failed')
+        return 1 if failed else 0
+
+    def merge(self, output):
+        """Join the final clips only if every scene has a valid clip for its current inputs."""
+        clips, problems = [], []
+        for scene in self.scenes:
+            entry, reason, details = lookup(self.job, self.manifest, scene, self.profile, self.inputs(scene)[0])
+            if entry:
+                clips.append(str(self.job / entry['clip_path']))
+            else:
+                problems.append(f'scene {scene}: {reason}{" (" + ", ".join(details[:5]) + ")" if details else ""}')
+        if problems:
+            message = f'Not merged. Render these {self.profile} scenes first: ' + '; '.join(problems)
+            self.run.append(stage='merge', event='warning', metadata={'message': message})
+            raise RenderError(message)
+        clip_list = self.run.dir / 'artifacts' / f'clips-{uuid.uuid4().hex[:8]}.json'
+        clip_list.write_text(json.dumps(clips, indent=2), encoding='utf-8')
+        return runlog.main(['exec', '--run-dir', str(self.run.dir), '--stage', 'merge', '--output', str(output), '--',
+                            sys.executable, str(SCRIPTS / 'video.py'), 'merge', str(clip_list), str(output)])
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--job-dir', required=True)
+    parser.add_argument('--run-dir', required=True)
+    parser.add_argument('--profile', choices=PROFILES, required=True)
+    parser.add_argument('--scene', action='append', help='scene ID; repeat for more scenes; default: all')
+    parser.add_argument('--force', action='store_true', help='render even if a valid clip exists')
+    parser.add_argument('--quality', choices=QUALITIES, help='Manim quality; default: l for draft, h for final')
+    parser.add_argument('--jobs', type=runlog.positive(int), default=os.cpu_count() or 1, help='scenes at the same time')
+    parser.add_argument('--timeout', type=runlog.positive(float), default=1800, help='seconds for each scene')
+    parser.add_argument('--no-manim-cache', action='store_true', help='pass --disable_caching to Manim')
+    parser.add_argument('--no-sandbox', action='store_true', help='only if the whole command already runs in a sandbox')
+    parser.add_argument('--merge', metavar='OUTPUT', help='verify the clips of all scenes and join them; do not render')
+    args = parser.parse_args(argv)
+    try:
+        if args.merge and (args.scene or args.force):
+            raise RenderError('--merge always uses all scenes and does not render')
+        coordinator = Coordinator(args)
+        if args.merge:
+            return coordinator.merge(Path(args.merge).resolve())
+        if not args.no_sandbox and not shutil.which('bwrap'):
+            raise RenderError('bubblewrap (bwrap) is not installed. Install it, or run this command in another sandbox '
+                              'and add --no-sandbox.')
+        return coordinator.render()
+    except (RenderError, runlog.RunlogError) as e:
+        print(f'render.py: {e}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, lambda number, _frame: sys.exit(128 + number))
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

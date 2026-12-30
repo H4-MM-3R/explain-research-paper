@@ -1,0 +1,468 @@
+"""Tests for the skill's scripts/render.py. A small Python command stands in for Manim, and JSON files for clips."""
+import contextlib
+import io
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parent.parent / 'skills' / 'explain-research-paper' / 'scripts'
+sys.path.insert(0, str(SCRIPTS))
+import render  # noqa: E402
+import runlog  # noqa: E402
+import video  # noqa: E402
+
+# Arguments: output, width, height, fps, scene file. A scene file with BROKEN fails after partial output.
+FAKE_MANIM = '''
+import json, pathlib, sys
+output, width, height, fps, source = sys.argv[1:]
+output, text = pathlib.Path(output), pathlib.Path(source).read_text()
+output.parent.mkdir(parents=True, exist_ok=True)
+if "SLOW" in text:
+    import time; print("started", flush=True); time.sleep(60)
+if "BROKEN" in text:
+    output.write_text("partial"); raise ValueError("DIAGNOSTIC " + source)
+if "WRONG_SIZE" in text:
+    width = 10
+print("Played 3 animations")
+output.write_text(json.dumps({"streams": [{"codec_type": "video", "width": int(width), "height": int(height),
+    "r_frame_rate": fps + "/1"}], "format": {"duration": "2.0"}, "source": text}))
+'''
+
+
+def fake_probe(path):
+    try:
+        return json.loads(Path(path).read_text())
+    except ValueError:
+        raise subprocess.CalledProcessError(1, 'ffprobe', stderr='Invalid data') from None
+
+
+def fake_command(job, media, path, class_name, quality, cached, sandboxed):
+    width, height, fps = render.QUALITIES[quality]
+    output = media / 'videos' / path.stem / f'{height}p{fps}' / f'{class_name}.mp4'
+    return [sys.executable, '-c', FAKE_MANIM, *map(str, (output, width, height, fps, path))]
+
+
+class RenderTestCase(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='render job ')
+        self.addCleanup(temporary.cleanup)
+        self.job = Path(temporary.name).resolve() / 'paper'
+        (self.job / 'scenes').mkdir(parents=True)
+        self.versions = {'manim': '1.0', 'python': '3.12'}
+        for target, name, value in ((video, 'probe', fake_probe), (render, 'manim_command', fake_command),
+                                    (render, 'package_versions', lambda packages: dict(self.versions)),
+                                    (runlog, 'environment', dict)):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.new_run()
+
+    def new_run(self):
+        self.run_log = runlog.Run.create(self.job)
+
+    def write(self, name, text):
+        path = self.job / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def scene(self, scene, body='', imports=''):
+        self.write(f'scenes/{scene}.py', f'{imports}\nclass Scene{scene}(Scene):\n    """{body}"""\n')
+
+    def scenes(self, count, **kwargs):
+        for i in range(1, count + 1):
+            self.scene(f'{i:02}', **kwargs)
+
+    def render(self, *options, profile='draft'):
+        """Return (exit status, output)."""
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            code = render.main(['--job-dir', str(self.job), '--run-dir', str(self.run_log.dir), '--profile', profile,
+                                '--no-sandbox', *options])
+        return code, output.getvalue()
+
+    def rendered(self, *options, **kwargs):
+        """Render in a new run. Return the scenes that started the renderer, from the log."""
+        self.new_run()
+        code, output = self.render(*options, **kwargs)
+        self.assertEqual(code, 0, output)
+        return self.started()
+
+    def started(self):
+        return sorted(e['scene_id'] for e in self.run_log.events()[0]
+                      if e['event'] == 'start' and e['stage'].startswith('render_'))
+
+    def reasons(self):
+        return {e['scene_id']: e['metadata']['cache_miss_reason'] for e in self.run_log.events()[0]
+                if 'cache_miss_reason' in e['metadata']}
+
+    def manifest(self):
+        return json.loads((self.job / render.MANIFEST).read_text())['scenes']
+
+    def clip(self, scene, profile='draft'):
+        return self.job / 'clips' / profile / f'{scene}.mp4'
+
+    def clips(self, profile='draft'):
+        return {p.stem: p.read_bytes() for p in (self.job / 'clips' / profile).glob('*.mp4')}
+
+    def cache(self, stage='render_draft'):
+        return runlog.summarize(self.run_log)['render_cache'][stage]
+
+
+class FingerprintTest(RenderTestCase):
+    def assert_invalidates(self, change, scenes, reason):
+        self.rendered()
+        change()
+        self.assertEqual(self.rendered(), scenes)
+        self.assertEqual(set(self.reasons().values()), {reason} if scenes else set())
+        self.assertEqual(self.rendered(), [])
+
+    def test_identical_inputs_are_reused_in_a_new_run(self):
+        self.scenes(2)
+        self.assertEqual(self.rendered(), ['01', '02'])
+        first = self.manifest()
+        for path in self.job.glob('scenes/*.py'):
+            os.utime(path, (1, 1))  # Modification times do not matter.
+        self.assertEqual(self.rendered(), [])
+        self.assertEqual(self.manifest(), first)
+
+    def test_source_change_affects_only_its_scene(self):
+        self.scenes(3)
+        self.assert_invalidates(lambda: self.scene('02', 'changed'), ['02'], 'source_changed')
+
+    def test_transitive_and_package_dependencies(self):
+        self.write('scenes/parts/__init__.py', '')
+        self.write('scenes/parts/colors.py', 'RED = 1')
+        self.write('scenes/parts/matrix.py', 'from .colors import RED')
+        self.write('scenes/common.py', 'def f():\n    from parts import matrix')
+        self.scene('01', imports='from common import *')
+        self.scene('02')
+        self.assert_invalidates(lambda: self.write('scenes/parts/colors.py', 'RED = 2'), ['01'], 'dependency_changed')
+        self.assertEqual(self.manifest()['01']['draft']['source_dependencies'],
+                         ['scenes/01.py', 'scenes/common.py', 'scenes/parts/__init__.py', 'scenes/parts/colors.py',
+                          'scenes/parts/matrix.py'])
+
+    def test_named_and_declared_assets(self):
+        self.write('assets/a.json', '1')
+        self.write('assets/more/b.json', '1')
+        self.scene('01', imports='DATA = open("assets/a.json").read()')
+        self.scene('02')
+        self.scene('03')
+        self.write('scenes.json', json.dumps({'dependencies': {'02': ['assets/more']}}))
+        self.rendered()
+        self.write('assets/a.json', '2')
+        self.assertEqual(self.rendered(), ['01'])
+        self.write('assets/more/b.json', '2')
+        self.assertEqual(self.rendered(), ['02'])
+        self.write('scenes.json', json.dumps({'dependencies': {'02': ['assets/none']}}))
+        self.assertIn('missing dependency', self.render()[1])
+
+    def test_unresolved_dependencies_are_handled_conservatively(self):
+        self.write('data/x.json', '1')
+        self.scene('01', imports='DATA = open(NAME).read()')
+        self.scene('02', imports='import importlib')
+        self.scene('03')
+        self.assert_invalidates(lambda: self.write('data/x.json', '2'), ['01', '02'], 'dependency_resolution_uncertain')
+
+    def test_quality_and_version(self):
+        self.scenes(1)
+        self.rendered()
+        self.assertEqual(self.rendered('--quality', 'm'), ['01'])
+        self.assertEqual(self.reasons(), {'01': 'render_config_changed'})
+        self.versions['manim'] = '1.1'
+        self.assertEqual(self.rendered('--quality', 'm'), ['01'])
+        self.assertEqual(self.reasons(), {'01': 'renderer_version_changed'})
+        self.write('manim.cfg', '[CLI]')
+        self.assertEqual(self.rendered('--quality', 'm'), ['01'])
+
+    def test_frame_rate_changes_the_fingerprint(self):
+        self.scenes(1)
+        self.rendered()
+        with mock.patch.dict(render.QUALITIES, {'l': (854, 480, 30)}):
+            self.assertEqual(self.rendered(), ['01'])
+
+    def test_draft_and_final_are_independent(self):
+        self.scenes(2)
+        self.rendered()
+        self.assertEqual(self.rendered(profile='final'), ['01', '02'])
+        self.assertEqual((self.rendered(), self.rendered(profile='final')), ([], []))
+        entry = self.manifest()['01']
+        self.assertNotEqual(entry['draft']['fingerprint'], entry['final']['fingerprint'])
+        self.assertEqual((entry['draft']['height'], entry['final']['height']), (480, 1080))
+
+    def test_scene_identity(self):
+        self.write('scenes/part.py', 'class Scene02(Scene): pass\nclass Scene10(Scene): pass\nclass Helper: pass')
+        self.scene('01')
+        self.assertEqual(self.rendered(), ['01', '02', '10'])
+        self.write('scenes.json', json.dumps({'order': ['10', '01', '02']}))
+        self.assertEqual(self.rendered(), [], 'a new order must not invalidate clips')
+        self.assertEqual(list(render.discover(self.job, render.read_config(self.job))), ['10', '01', '02'])
+        self.write('scenes.json', json.dumps({'order': ['10', '01']}))
+        self.assertIn('every scene once', self.render()[1])
+        (self.job / 'scenes.json').unlink()
+        self.write('scenes/copy.py', 'class Scene02(Scene): pass')
+        self.assertIn('defined twice', self.render()[1])
+
+    def test_stateful_code_is_found(self):
+        self.write('scenes/a.py', 'f = lambda m, dt: m.rotate(dt)')
+        self.write('scenes/b.py', 'import numpy as np\nx = np.random.rand()')
+        self.write('scenes/c.py', 'f = lambda m: m')
+        self.assertEqual([render.inspect_source(self.job / f'scenes/{n}.py', self.job)['stateful'] for n in 'abc'],
+                         [True, True, False])
+
+
+class ReuseTest(RenderTestCase):
+    def test_damaged_clips_are_rendered_again(self):
+        self.scenes(5)
+        self.rendered()
+        self.clip('01').unlink()
+        self.clip('02').write_text('')
+        self.clip('03').write_text('not a video')
+        self.clip('04').write_text(self.clip('04').read_text() + ' ')  # Still readable, but modified.
+        self.assertEqual(self.rendered(), ['01', '02', '03', '04'])
+        self.assertEqual(self.reasons(), {'01': 'artifact_missing', '02': 'artifact_invalid', '03': 'artifact_invalid',
+                                          '04': 'artifact_invalid'})
+        self.assertEqual(self.cache()['invalid_entries'], 4)
+
+    def test_unusable_manifests_never_give_a_hit(self):
+        self.scenes(1)
+        self.rendered()
+        path = self.job / render.MANIFEST
+        newer = {**json.loads(path.read_text()), 'schema_version': 99}
+        for text, reason in ((json.dumps(newer), 'unsupported_manifest_version'), ('{"sch', 'manifest_unreadable'),
+                             ('[]', 'manifest_unreadable')):
+            path.write_text(text)
+            self.assertEqual(self.rendered(), ['01'])
+            self.assertEqual(self.reasons(), {'01': reason})
+        self.assertEqual(len(list(self.job.glob(f'{render.MANIFEST}.*.bak'))), 3)
+
+    def test_force_and_scene_selection(self):
+        self.scenes(3)
+        self.assertEqual(self.rendered('--scene', '02'), ['02'])
+        self.assertEqual(self.rendered('--scene', '02', '--force'), ['02'])
+        self.assertEqual(self.reasons(), {'02': 'forced_render'})
+        self.assertIn('Unknown scene 9', self.render('--scene', '9')[1])
+
+    def test_manim_segments_are_kept_only_for_the_same_inputs(self):
+        self.scenes(1)
+        self.rendered()
+        segment = self.job / 'media/draft/01/segment'
+        segment.write_text('x')
+        self.rendered('--force')
+        self.assertTrue(segment.exists())
+        self.scene('01', 'changed')
+        self.rendered()
+        self.assertFalse(segment.exists())
+        segment.write_text('x')
+        self.scene('01', 'BROKEN')
+        self.render()
+        self.scene('01', 'changed')
+        self.assertEqual(self.rendered('--force'), ['01'])
+        self.assertFalse(segment.exists(), 'a failed render can leave partial segments')
+
+    def test_manim_command(self):
+        mock.patch.stopall()
+        path = self.job / 'scenes' / '01.py'
+        for cached in (True, False):
+            command = render.manim_command(self.job, self.job / 'media/draft/01', path, 'Scene01', 'l', cached, True)
+            self.assertEqual('--disable_caching' in command, not cached)
+        self.assertEqual(command[:2], ['bwrap', '--unshare-all'])
+        writable = [command[i + 1] for i, a in enumerate(command) if a == '--bind']
+        self.assertEqual(writable, [str(self.job / 'media/draft/01')])
+        self.assertNotIn(str(Path.home()), command)
+
+
+class ReliabilityTest(RenderTestCase):
+    def test_failure_keeps_the_previous_clip(self):
+        self.scenes(2)
+        self.rendered()
+        clips, entry = self.clips(), self.manifest()['01']['draft']
+        for body in ('BROKEN', 'WRONG_SIZE'):
+            self.scene('01', body)
+            self.new_run()
+            self.assertEqual(self.render()[0], 1)
+            self.assertEqual(self.clips(), clips)
+            self.assertEqual(self.manifest()['01']['draft']['fingerprint'], entry['fingerprint'])
+            self.assertEqual(self.cache()['failed_renders'], 1)
+        self.assertEqual(runlog.summarize(self.run_log)['failures'][0]['error_type'], 'validation_failed')
+        self.scene('01')
+        self.assertEqual(self.rendered(), [], 'the old source matches its old clip again')
+
+    def test_syntax_error_affects_one_scene(self):
+        self.scenes(3)
+        self.write('scenes/02.py', 'class Scene02(Scene):\n    BROKEN = (')
+        code, _ = self.render()
+        self.assertEqual((code, sorted(self.clips())), (1, ['01', '03']))
+
+    def test_input_change_during_the_render_is_not_published(self):
+        self.scenes(1)
+        original = render.Coordinator.start
+
+        def start(coordinator, work):
+            original(coordinator, work)
+            self.scene('01', 'edited meanwhile')
+        with mock.patch.object(render.Coordinator, 'start', start):
+            code, output = self.render()
+        self.assertEqual(code, 1)
+        self.assertIn('inputs changed', output)
+        self.assertEqual(self.clips(), {})
+
+    def test_stop_between_publication_and_manifest_is_safe(self):
+        self.scenes(1)
+        self.rendered()
+        self.scene('01', 'new')
+        with mock.patch.object(render.Manifest, 'update', side_effect=[None, KeyboardInterrupt]):
+            with self.assertRaises(KeyboardInterrupt):
+                self.render()
+        self.assertIn('new', self.clip('01').read_text())
+        self.scene('01')  # The old manifest entry matches, but the clip belongs to the new source.
+        self.assertEqual(self.rendered(), ['01'])
+        self.assertEqual(self.reasons(), {'01': 'artifact_invalid'})
+
+    def test_concurrent_manifest_updates_keep_all_entries(self):
+        code = (f'import sys; sys.path.insert(0, {str(SCRIPTS)!r}); import pathlib, render\n'
+                'm = render.Manifest(pathlib.Path(sys.argv[1]))\n'
+                'for i in range(10): m.update(f"{sys.argv[2]}{i}", "draft", lambda e: {"status": "success"})')
+        writers = [subprocess.Popen([sys.executable, '-c', code, str(self.job), str(n)]) for n in range(1, 7)]
+        self.assertEqual([w.wait(60) for w in writers], [0] * 6)
+        self.assertEqual(len(self.manifest()), 60)
+        self.assertEqual([p.name for p in self.job.glob(f'.{render.MANIFEST}.*')], [f'.{render.MANIFEST}.lock'])
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX signals')
+    def test_interrupted_run_resumes(self):
+        self.scenes(3)
+        self.scene('02', 'SLOW')
+        pid = os.fork()
+        if not pid:  # A separate process, because the signal ends it.
+            code = 1
+            try:
+                signal.signal(signal.SIGTERM, lambda number, _: sys.exit(128 + number))
+                self.render()
+            except SystemExit as e:
+                code = e.code
+            finally:
+                os._exit(code)
+        deadline = time.monotonic() + 20
+        log = self.run_log.dir / 'render_draft/02/attempt-001.log'
+        while not (len(self.clips()) == 2 and log.exists() and 'started' in log.read_text()
+                   and len(self.manifest()) == 3 and self.manifest()['03']['draft']['status'] == 'success'
+                   and self.manifest()['01']['draft']['status'] == 'success'):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        os.kill(pid, signal.SIGTERM)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 143)
+        self.assertEqual([(e['scene_id'], e['error_type']) for e in self.run_log.events()[0] if e['event'] == 'error'],
+                         [('02', 'interrupted')])
+        self.scene('02')
+        self.assertEqual(self.rendered(), ['02'])
+
+    @unittest.skipUnless(os.name == 'posix', 'inherited locks')
+    def test_second_process_waits_for_the_same_scene(self):
+        self.scenes(1)
+        coordinator = render.Coordinator(mock.Mock(job_dir=self.job, run_dir=self.run_log.dir, profile='draft', quality=None,
+                                                   no_sandbox=True, force=False))
+        with contextlib.redirect_stdout(io.StringIO()):
+            work = coordinator.decide('01')
+        code = (f'import sys; sys.path.insert(0, {str(SCRIPTS)!r}); import runlog\n'
+                'f = open(sys.argv[1], "a+b"); print("waiting", flush=True); runlog.lock(f); print("locked")')
+        waiting = subprocess.Popen([sys.executable, '-c', code, str(self.job / 'media/draft/01.lock')], stdout=subprocess.PIPE)
+        self.addCleanup(waiting.stdout.close)
+        waiting.stdout.readline()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            waiting.wait(0.3)
+        work['lock'].close()
+        self.assertEqual(waiting.wait(20), 0)
+
+
+class MergeGateTest(RenderTestCase):
+    def merge(self):
+        with mock.patch.object(runlog, 'main', return_value=0) as wrapper:
+            code, output = self.render('--merge', str(self.job / 'explanation.mp4'), profile='final')
+        if not wrapper.called:
+            return code, output
+        command = wrapper.call_args[0][0]
+        return code, json.loads(Path(command[command.index('merge', command.index('--')) + 1]).read_text())
+
+    def test_only_complete_and_current_sets_are_merged_in_order(self):
+        self.scenes(3)
+        self.assertIn('scene 01: no_manifest_entry', self.merge()[1])
+        self.rendered(profile='final')
+        self.write('scenes.json', json.dumps({'order': ['03', '01', '02']}))
+        self.assertEqual(self.merge(), (0, [str(self.clip(s, 'final')) for s in ('03', '01', '02')]))
+        self.scene('02', 'changed')
+        code, output = self.merge()
+        self.assertEqual(code, 2)
+        self.assertIn('scene 02: source_changed', output)
+        self.assertNotIn('scene 01', output)
+        self.assertEqual(len(runlog.summarize(self.run_log)['warnings']), 1)
+
+
+class RegressionTest(RenderTestCase):
+    def test_scene_3_recovery(self):
+        self.scenes(5)
+        self.scene('03', 'BROKEN')
+        self.assertEqual(self.render(profile='final')[0], 1)
+        clips = self.clips('final')
+        self.assertEqual(sorted(clips), ['01', '02', '04', '05'])
+        self.assertEqual(sorted(s for s, e in self.manifest().items() if e['final']['status'] == 'success'), sorted(clips))
+        log = self.run_log.dir / 'render_final/03/attempt-001.log'
+        original = log.read_bytes()
+        self.assertIn(b'DIAGNOSTIC', original)
+        with mock.patch.object(runlog, 'main') as merge:
+            self.assertEqual(self.render('--merge', str(self.job / 'out.mp4'), profile='final')[0], 2)
+        merge.assert_not_called()
+
+        self.scene('03', 'fixed')
+        self.assertEqual(self.render(profile='final')[0], 0)  # The same run, so attempts continue.
+        self.assertEqual(self.started(), ['01', '02', '03', '03', '04', '05'])
+        self.assertEqual(self.reasons()['03'], 'previous_attempt_failed')
+        after = self.clips('final')
+        self.assertEqual({s: after[s] for s in clips}, clips)
+        self.assertEqual(log.read_bytes(), original)
+        self.assertTrue(log.with_name('attempt-002.log').exists())
+        self.assertEqual([e['final']['status'] for e in self.manifest().values()], ['success'] * 5)
+        summary = runlog.summarize(self.run_log)
+        self.assertEqual([(s['scene_id'], s['final_status']) for s in summary['scenes']][:3],
+                         [('01', 'reused'), ('02', 'reused'), ('03', 'success')])
+        with mock.patch.object(runlog, 'main', return_value=0) as merge:
+            self.assertEqual(self.render('--merge', str(self.job / 'out.mp4'), profile='final')[0], 0)
+        merge.assert_called_once()
+
+    def test_visual_repair(self):
+        self.write('scenes/shared.py', 'GAP = 1')
+        self.scenes(9)
+        for scene in ('02', '04', '06'):
+            self.scene(scene, imports='from shared import GAP')
+        self.assertEqual(len(self.rendered()), 9)
+        before = self.manifest()
+        for scene in ('04', '06'):
+            self.scene(scene, 'corrected', imports='from shared import GAP')
+        self.assertEqual(self.rendered(), ['04', '06'])
+        after, cache = self.manifest(), self.cache()
+        self.assertEqual((cache['requested'], cache['reused'], cache['renders']), (9, 7, 2))
+        self.assertAlmostEqual(cache['hit_rate'], 7 / 9)
+        self.assertGreater(cache['estimated_avoided_render_ms'], 0)
+        for scene in before:
+            same = before[scene]['draft']['clip_sha256'] == after[scene]['draft']['clip_sha256']
+            self.assertEqual(same, scene not in ('04', '06'))
+            self.assertEqual(before[scene]['draft']['fingerprint'] == after[scene]['draft']['fingerprint'], same)
+        hits = [e for e in self.run_log.events()[0] if e['event'] == 'skipped']
+        self.assertEqual(len(hits), 7)
+        self.assertEqual({(h['elapsed_ms'], h['metadata']['cache_status']) for h in hits}, {(None, 'hit')})
+        text = runlog.to_markdown(runlog.summarize(self.run_log))
+        self.assertIn('| render_draft | 9 | 7 | 78% | 2 | 0 | 0 |', text)
+        self.assertIn('because of source_changed: 2', text)
+
+        self.write('scenes/shared.py', 'GAP = 2')
+        self.assertEqual(self.rendered(), ['02', '04', '06'])
+        self.assertEqual(set(self.reasons().values()), {'dependency_changed'})
+
+
+if __name__ == '__main__':
+    unittest.main()
