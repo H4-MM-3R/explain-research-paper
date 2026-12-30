@@ -33,7 +33,7 @@ Read `references/quality.md` before generating scenes. Plan a concrete visual ch
 - Write one independent Manim Community `Scene` class per numbered file under `scenes/`. Use predictable class names (`Scene01`, `Scene02`, etc.). Keep shared styling small. Use Cairo and a consistent 16:9 canvas. Do not mix ManimGL imports with Manim Community.
 - Generate only the scene code needed for the lesson. Use verified Manim APIs; consult installed documentation or official docs if uncertain. Use MathTex only if LaTeX works; otherwise use readable text or simplify notation without changing meaning.
 - Review all generated Python before execution. Permit only expected rendering operations. `render.py` runs each scene in bubblewrap. If that is not available, use the harness sandbox or an isolated local environment with no credentials, no network, restricted writable paths, and resource limits. A Python syntax check is not a security sandbox. Do not bypass sandbox restrictions. If safe execution is unavailable, report the blocker and provide sources instead of executing unknown code.
-- Read `references/rendering.md`, then render all drafts with `python <skill>/scripts/render.py --job-dir <job> --run-dir <run> --profile draft`. It reuses valid clips and renders only scenes whose inputs changed. Clips are in `clips/draft/`. Do not delete `clips/`, `media/` or `render-manifest.json`. Do not add `--manim-cache` for normal work: it slows down first renders.
+- Read `references/rendering.md`, then render all drafts with `python <skill>/scripts/render.py --job-dir <job> --run-dir <run> --profile draft` (480p15). It reuses valid clips and renders only scenes whose inputs changed. Clips are in `clips/draft/`. Do not delete `clips/`, `media/` or `render-manifest.json`. Do not add `--manim-cache` for normal work: it slows down first renders.
 - If a scene fails, read its attempt log, correct that scene and run the same command again. Successful scenes are kept.
 
 ## 4. Quality gate and bounded repair
@@ -42,7 +42,7 @@ For each new draft clip, run `python <skill>/scripts/video.py frames <draft.mp4>
 
 Check paper fidelity, readable text, clipping, overlap, camera bounds, meaningful motion, example correctness, and pacing. Watch or sample final clips again if timing or layout changed. Fix only failing scenes, then run the draft command again and inspect every clip that it rendered. A change to a shared file renders all scenes that use it. Allow up to two repairs after the initial attempt per scene. If still broken, simplify the visual representation without removing the essential concept. Never substitute an unverified explanation merely to get a successful render. Read the attempt log of a failed render before the repair. Report unresolved defects. Keep all attempt logs and successful clips; resume from the last verified stage.
 
-When all drafts pass, run the command with `--profile final` (1080p60). Use `--quality` only if the user requests another resolution.
+When all drafts pass, run the command with `--profile final` (1080p30). Use `--fps 60` or another `--resolution` only if the user requests it, and then use the same options for `--merge`.
 
 ## 5. Deliver
 

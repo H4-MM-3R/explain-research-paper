@@ -14,12 +14,18 @@ python <skill>/scripts/render.py --job-dir <job> --run-dir <run> --profile draft
 # Final clips, then the final video.
 python <skill>/scripts/render.py --job-dir <job> --run-dir <run> --profile final
 python <skill>/scripts/render.py --job-dir <job> --run-dir <run> --profile final --merge <job>/explanation.mp4
+
+# Final video at 1080p60. Use the same options for --merge.
+python <skill>/scripts/render.py --job-dir <job> --run-dir <run> --profile final --fps 60
+python <skill>/scripts/render.py --job-dir <job> --run-dir <run> --profile final --fps 60 --merge <job>/explanation.mp4
 ```
 
 | Option | Effect |
 | --- | --- |
 | `--force` | Render even if a valid clip exists |
-| `--quality l\|m\|h\|p\|k` | Manim quality. Default: `l` (480p15) for drafts, `h` (1080p60) for final clips. Use the same value for `--merge`. |
+| `--fps N` | Frame rate, for example `60` or `29.97` |
+| `--resolution WxH` | Size, for example `1280x720` |
+| `--quality l\|m\|h\|p\|k` | Manim preset. See "Profiles". |
 | `--jobs N` | Scenes at the same time. Default: the number of logical CPUs. |
 | `--timeout S` | Seconds for each scene. Default: 1800. |
 | `--manim-cache` | Use Manim's own animation cache. Default: off. See "Manim's own cache". |
@@ -28,6 +34,31 @@ python <skill>/scripts/render.py --job-dir <job> --run-dir <run> --profile final
 Exit status: 0 if all requested scenes have valid clips, 1 if a scene failed, 2 if the request is not valid or the merge is refused. An interruption gives 128 + signal number.
 
 By default each scene runs in bubblewrap (`bwrap`): no network, no home directory, no environment variables, a read-only job directory, and write access only to its own media directory. If `bwrap` is missing, the command stops. Fonts must be in the system font directories.
+
+## Profiles
+
+| Profile | Size | Frame rate |
+| --- | --- | --- |
+| `draft` | 854x480 | 15 |
+| `final` | 1920x1080 | 30 |
+
+The script finds each value in this order:
+
+1. `--resolution` and `--fps`
+2. `--quality`: `l` 854x480 at 15, `m` 1280x720 at 30, `h` 1920x1080 at 60, `p` 2560x1440 at 60, `k` 3840x2160 at 60
+3. the profile
+
+For example, `--profile final --quality h` gives 1080p60, and `--quality h --fps 30` gives 1080p30. Manim receives only the resulting size and frame rate, not the preset.
+
+Limits, checked before a render starts:
+
+- Width and height must be even and at most 16384, because H.264 needs this.
+- The size must be 16:9 within one pixel of width, because the scenes are designed for this canvas.
+- The frame rate must be a positive number. Manim writes a rate near an NTSC rate as that rate: `29.97` gives 30000/1001. Therefore a clip can differ by less than 0.02 frames per second.
+
+Use the same options for `--merge`. A clip with another size or frame rate is refused, so clips with different settings are never mixed. Each profile keeps one clip for each scene: after a change from 30 to 60 frames per second, all final clips render again, and the new ones replace the old ones. Different options with the same result, such as `--profile final` and `--profile final --fps 30`, reuse the same clips.
+
+A higher frame rate gives smoother motion, but it does not make text or diagrams sharper. It needs more frames, so the render takes longer. Animations keep their length, but Manim rounds each one up to a whole number of frames. A scene can therefore be up to one frame longer for each animation. A `dt` updater runs once for each frame. Motion in proportion to `dt` keeps its speed. A simulation in steps, or code that counts frames, can give a different result, so inspect such scenes in the final clip.
 
 ## Scenes
 

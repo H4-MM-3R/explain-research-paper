@@ -28,7 +28,7 @@ MANIFEST = 'render-manifest.json'
 SCRIPTS = Path(__file__).resolve().parent
 QUALITIES = {'l': (854, 480, 15), 'm': (1280, 720, 30), 'h': (1920, 1080, 60), 'p': (2560, 1440, 60),
              'k': (3840, 2160, 60)}
-PROFILES = {'draft': 'l', 'final': 'h'}
+PROFILES = {'draft': (854, 480, 15), 'final': (1920, 1080, 30)}
 SCENE_CLASS = r'Scene([0-9][A-Za-z0-9_]*)'
 # Generated files are never inputs of a scene.
 GENERATED = {'clips', 'media', 'logs', 'frames', '__pycache__', MANIFEST}
@@ -39,6 +39,31 @@ FILE_READERS = {'open', 'read_text', 'read_bytes', 'loadtxt', 'genfromtxt', 'fro
 
 class RenderError(Exception):
     """The request cannot be processed."""
+
+
+# --- Render settings -----------------------------------------------------------------
+
+def resolution(text):
+    """Parse WIDTHxHEIGHT. Refuse sizes that the encoder or the 16:9 canvas does not support."""
+    match = re.fullmatch(r'([0-9]{1,6})x([0-9]{1,6})', text)
+    if not match:
+        raise argparse.ArgumentTypeError(f'{text!r} is not WIDTHxHEIGHT, for example 1280x720')
+    width, height = int(match[1]), int(match[2])
+    if not (width and height) or width % 2 or height % 2 or max(width, height) > 16384:
+        raise argparse.ArgumentTypeError(f'{text}: H.264 needs an even width and height from 2 to 16384')
+    if abs(9 * width - 16 * height) > 9:  # One pixel of width, because 480 lines have no exact 16:9 width.
+        raise argparse.ArgumentTypeError(f'{text} is not 16:9, which the scenes are designed for')
+    return width, height
+
+
+def render_settings(profile, quality=None, size=None, fps=None):
+    """Resolve the effective settings: explicit size and frame rate, then the quality preset, then the profile."""
+    width, height, rate = QUALITIES[quality] if quality else PROFILES[profile]
+    width, height = size or (width, height)
+    rate = fps or rate
+    rate = int(rate) if rate == int(rate) else rate  # 30 and 30.0 must give the same fingerprint.
+    return {'profile': profile, 'width': width, 'height': height, 'fps': rate, 'renderer': 'cairo',
+            'arguments': ['--renderer', 'cairo', '--resolution', f'{width},{height}', '--fps', str(rate)]}
 
 
 # --- Scenes and their inputs --------------------------------------------------
@@ -172,7 +197,7 @@ def package_versions(packages):
     return {**versions, 'python': '.'.join(platform.python_version_tuple()[:2])}
 
 
-def collect_inputs(job, scene, path, class_name, quality, declared, sandboxed):
+def collect_inputs(job, scene, path, class_name, settings, declared, sandboxed):
     """Return everything that can change the clip. Equal inputs give an equal fingerprint."""
     sources, queue = {}, [path]
     while queue:
@@ -198,11 +223,10 @@ def collect_inputs(job, scene, path, class_name, quality, declared, sandboxed):
         p = Path(os.path.abspath(p))
         return p.relative_to(job).as_posix() if p.is_relative_to(job) else runlog.clean_text(str(p))
 
-    width, height, fps = QUALITIES[quality]
     inputs = {
         'schema_version': SCHEMA_VERSION, 'class_name': class_name, 'source': label(path),
         'files': {label(p): sha256(p) for p in sorted(files)},
-        'render': {'width': width, 'height': height, 'fps': fps, 'renderer': 'cairo'},
+        'render': {k: settings[k] for k in ('width', 'height', 'fps', 'renderer')},
         'versions': package_versions(set().union(*(s['packages'] for s in sources.values()))),
         'uncertain': uncertain}
     return inputs, any(s['stateful'] for s in sources.values())
@@ -265,8 +289,9 @@ def check_clip(path, render):
         duration = float(info['format']['duration'])
     except (subprocess.CalledProcessError, KeyError, TypeError, ValueError, ZeroDivisionError):
         raise video.ValidationError('not a readable video') from None
-    if (*size, rate) != (render['width'], render['height'], render['fps']):
-        raise video.ValidationError(f'{size[0]}x{size[1]} at {rate} fps is not the requested format')
+    # Manim writes rates such as 29.97 as 30000/1001 if they are less than 0.02 apart.
+    if size != (render['width'], render['height']) or abs(float(rate) - render['fps']) >= 0.02:
+        raise video.ValidationError(f'{size[0]}x{size[1]} at {rate} fps, expected {render["width"]}x{render["height"]} at {render["fps"]} fps')
     if not duration > 0:
         raise video.ValidationError('no duration')
     return duration
@@ -312,9 +337,9 @@ def lookup(job, manifest, scene, profile, inputs):
 
 # --- Rendering --------------------------------------------------------------------
 
-def manim_command(job, media, path, class_name, quality, cached, sandboxed):
+def manim_command(job, media, path, class_name, settings, cached, sandboxed):
     """Build the Manim command, by default inside bubblewrap without network, home or write access to the job."""
-    command = [sys.executable, '-m', 'manim', 'render', f'-q{quality}', '--progress_bar', 'none',
+    command = [sys.executable, '-m', 'manim', 'render', *settings['arguments'], '--progress_bar', 'none',
                '--media_dir', str(media), *([] if cached else ['--disable_caching']), str(path.relative_to(job)), class_name]
     # One thread for each scene, because scenes run in parallel. Wide lines keep log messages in one piece.
     env = {'PYTHONPATH': str(job / 'scenes'), 'PYTHONDONTWRITEBYTECODE': '1', 'OMP_NUM_THREADS': '1',
@@ -347,7 +372,9 @@ class Coordinator:
         if self.run.job_dir != self.job:
             raise RenderError(f'{self.run.dir} is not a run of {self.job}')
         self.profile, self.stage = args.profile, f'render_{args.profile}'
-        self.quality = args.quality or PROFILES[args.profile]
+        self.settings = render_settings(args.profile, args.quality, args.resolution, args.fps)
+        self.log_settings = {'effective_resolution': f'{self.settings["width"]}x{self.settings["height"]}',
+                             'effective_fps': self.settings['fps'], 'quality_preset': args.quality}
         self.config = read_config(self.job)
         self.scenes = discover(self.job, self.config)
         self.manifest = Manifest(self.job)
@@ -355,7 +382,10 @@ class Coordinator:
     def inputs(self, scene):
         path, class_name = self.scenes[scene]
         declared = self.config.get('dependencies', {}).get(scene, [])
-        return collect_inputs(self.job, scene, path, class_name, self.quality, declared, not self.args.no_sandbox)
+        return collect_inputs(self.job, scene, path, class_name, self.settings, declared, not self.args.no_sandbox)
+
+    def meta_arguments(self):
+        return [a for k, v in self.log_settings.items() if v is not None for a in ('--meta', f'{k}={v}')]
 
     def decide(self, scene):
         """Record a cache decision. Return None for a reused clip, otherwise the work to do with its lock held."""
@@ -370,7 +400,7 @@ class Coordinator:
             entry, reason, details = lookup(self.job, self.manifest, scene, self.profile, inputs)
             if self.args.force:
                 entry, reason, details = None, 'forced_render', []
-            metadata = {'render_profile': self.profile, 'fingerprint': fingerprint(inputs),
+            metadata = {'render_profile': self.profile, **self.log_settings, 'fingerprint': fingerprint(inputs),
                         'cache_status': 'hit' if entry else 'miss', 'uncertain_dependencies': inputs['uncertain'],
                         'cache_validation_ms': round((time.monotonic() - began) * 1000)}
             if entry:
@@ -405,16 +435,16 @@ class Coordinator:
             media.mkdir()
         self.manifest.update(scene, self.profile, lambda e: {**e, 'manim_cache': None, 'status': e.get('status', 'incomplete')})
         height, fps = work['inputs']['render']['height'], work['inputs']['render']['fps']
-        work.update(cached=cached, output=media / 'videos' / path.stem / f'{height}p{fps}' / f'{class_name}.mp4')
+        work.update(cached=cached, output=media / 'videos' / path.stem / f'{height}p{fps:g}' / f'{class_name}.mp4')
         work['output'].unlink(missing_ok=True)
-        command = manim_command(self.job, media, path, class_name, self.quality, cached, not self.args.no_sandbox)
+        command = manim_command(self.job, media, path, class_name, self.settings, cached, not self.args.no_sandbox)
         # The wrapper inherits the lock, so the scene stays locked if only this process is killed.
         work['process'] = subprocess.Popen(
             [sys.executable, str(SCRIPTS / 'runlog.py'), 'exec', '--run-dir', str(self.run.dir), '--stage', self.stage,
              '--scene', scene, '--profile', self.profile, '--operation-id', work['operation'], '--source', str(path),
              '--output', str(work['output']), '--timeout', str(self.args.timeout), '--meta', f'fingerprint={identity}',
              '--meta', f'cache_config={"enabled" if cached else "disabled"}', '--meta', f'cache_config_reason={cache_reason}',
-             '--meta', 'renderer=cairo', '--', *command],
+             '--meta', 'renderer=cairo', *self.meta_arguments(), '--', *command],
             cwd=self.job, stdin=subprocess.DEVNULL, **({'pass_fds': [work['lock'].fileno()]} if os.name == 'posix' else {}))
 
     def finish(self, work):
@@ -507,7 +537,8 @@ class Coordinator:
             raise RenderError(message)
         clip_list = self.run.dir / 'artifacts' / f'clips-{uuid.uuid4().hex[:8]}.json'
         clip_list.write_text(json.dumps(clips, indent=2), encoding='utf-8')
-        return runlog.main(['exec', '--run-dir', str(self.run.dir), '--stage', 'merge', '--output', str(output), '--',
+        return runlog.main(['exec', '--run-dir', str(self.run.dir), '--stage', 'merge', '--output', str(output),
+                            '--meta', f'render_profile={self.profile}', *self.meta_arguments(), '--',
                             sys.executable, str(SCRIPTS / 'video.py'), 'merge', str(clip_list), str(output)])
 
 
@@ -518,7 +549,9 @@ def main(argv=None):
     parser.add_argument('--profile', choices=PROFILES, required=True)
     parser.add_argument('--scene', action='append', help='scene ID; repeat for more scenes; default: all')
     parser.add_argument('--force', action='store_true', help='render even if a valid clip exists')
-    parser.add_argument('--quality', choices=QUALITIES, help='Manim quality; default: l for draft, h for final')
+    parser.add_argument('--quality', choices=QUALITIES, help='Manim preset, instead of the profile default')
+    parser.add_argument('--resolution', type=resolution, metavar='WIDTHxHEIGHT', help='default: 854x480 for draft, 1920x1080 for final')
+    parser.add_argument('--fps', type=runlog.positive(float), help='frame rate; default: 15 for draft, 30 for final')
     parser.add_argument('--jobs', type=runlog.positive(int), default=os.cpu_count() or 1, help='scenes at the same time')
     parser.add_argument('--timeout', type=runlog.positive(float), default=1800, help='seconds for each scene')
     parser.add_argument('--manim-cache', action='store_true', help="use Manim's animation cache for repeated renders of the same inputs")

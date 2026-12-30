@@ -1,8 +1,10 @@
 """Tests for the skill's scripts/render.py. A small Python command stands in for Manim, and JSON files for clips."""
 import contextlib
+import importlib.util
 import io
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -30,6 +32,8 @@ if "BROKEN" in text:
     output.write_text("partial"); raise ValueError("DIAGNOSTIC " + source)
 if "WRONG_SIZE" in text:
     width = 10
+if "WRONG_RATE" in text:
+    fps = "60"
 print("Played 3 animations")
 output.write_text(json.dumps({"streams": [{"codec_type": "video", "width": int(width), "height": int(height),
     "r_frame_rate": fps + "/1"}], "format": {"duration": "2.0"}, "source": text}))
@@ -43,8 +47,8 @@ def fake_probe(path):
         raise subprocess.CalledProcessError(1, 'ffprobe', stderr='Invalid data') from None
 
 
-def fake_command(job, media, path, class_name, quality, cached, sandboxed):
-    width, height, fps = render.QUALITIES[quality]
+def fake_command(job, media, path, class_name, settings, cached, sandboxed):
+    width, height, fps = settings['width'], settings['height'], settings['fps']
     output = media / 'videos' / path.stem / f'{height}p{fps}' / f'{class_name}.mp4'
     return [sys.executable, '-c', FAKE_MANIM, *map(str, (output, width, height, fps, path))]
 
@@ -184,8 +188,8 @@ class FingerprintTest(RenderTestCase):
     def test_frame_rate_changes_the_fingerprint(self):
         self.scenes(1)
         self.rendered()
-        with mock.patch.dict(render.QUALITIES, {'l': (854, 480, 30)}):
-            self.assertEqual(self.rendered(), ['01'])
+        self.assertEqual(self.rendered('--fps', '30'), ['01'])
+        self.assertEqual(self.reasons(), {'01': 'render_config_changed'})
 
     def test_draft_and_final_are_independent(self):
         self.scenes(2)
@@ -304,9 +308,11 @@ class ReuseTest(RenderTestCase):
     def test_manim_command(self):
         mock.patch.stopall()
         path = self.job / 'scenes' / '01.py'
+        settings = render.render_settings('final')
         for cached in (True, False):
-            command = render.manim_command(self.job, self.job / 'media/draft/01', path, 'Scene01', 'l', cached, True)
+            command = render.manim_command(self.job, self.job / 'media/draft/01', path, 'Scene01', settings, cached, True)
             self.assertEqual('--disable_caching' in command, not cached)
+        self.assertIn('--renderer cairo --resolution 1920,1080 --fps 30', ' '.join(command))
         self.assertEqual(command[:2], ['bwrap', '--unshare-all'])
         writable = [command[i + 1] for i, a in enumerate(command) if a == '--bind']
         self.assertEqual(writable, [str(self.job / 'media/draft/01')])
@@ -318,7 +324,7 @@ class ReliabilityTest(RenderTestCase):
         self.scenes(2)
         self.rendered()
         clips, entry = self.clips(), self.manifest()['01']['draft']
-        for body in ('BROKEN', 'WRONG_SIZE'):
+        for body in ('BROKEN', 'WRONG_SIZE', 'WRONG_RATE'):
             self.scene('01', body)
             self.new_run()
             self.assertEqual(self.render()[0], 1)
@@ -401,7 +407,7 @@ class ReliabilityTest(RenderTestCase):
     def test_second_process_waits_for_the_same_scene(self):
         self.scenes(1)
         coordinator = render.Coordinator(mock.Mock(job_dir=self.job, run_dir=self.run_log.dir, profile='draft', quality=None,
-                                                   no_sandbox=True, force=False))
+                                                   resolution=None, fps=None, no_sandbox=True, force=False))
         with contextlib.redirect_stdout(io.StringIO()):
             work = coordinator.decide('01')
         code = (f'import sys; sys.path.insert(0, {str(SCRIPTS)!r}); import runlog\n'
@@ -416,9 +422,9 @@ class ReliabilityTest(RenderTestCase):
 
 
 class MergeGateTest(RenderTestCase):
-    def merge(self):
+    def merge(self, *options):
         with mock.patch.object(runlog, 'main', return_value=0) as wrapper:
-            code, output = self.render('--merge', str(self.job / 'explanation.mp4'), profile='final')
+            code, output = self.render('--merge', str(self.job / 'explanation.mp4'), *options, profile='final')
         if not wrapper.called:
             return code, output
         command = wrapper.call_args[0][0]
@@ -436,6 +442,105 @@ class MergeGateTest(RenderTestCase):
         self.assertIn('scene 02: source_changed', output)
         self.assertNotIn('scene 01', output)
         self.assertEqual(len(runlog.summarize(self.run_log)['warnings']), 1)
+
+
+    def test_merge_uses_the_same_settings_as_the_render(self):
+        self.scenes(2)
+        self.rendered('--fps', '60', profile='final')
+        clips = [str(self.clip(s, 'final')) for s in ('01', '02')]
+        self.assertEqual(self.merge('--fps', '60'), (0, clips))
+        self.assertEqual(self.merge('--quality', 'h'), (0, clips))
+        self.assertIn('scene 01: render_config_changed (render); scene 02: render_config_changed', self.merge()[1])
+        self.rendered('--scene', '01', profile='final')  # Now the set has 30 and 60 frames/s.
+        for options, stale in (((), '02'), (('--fps', '60'), '01')):
+            code, output = self.merge(*options)
+            self.assertEqual(code, 2)
+            self.assertIn(f'first: scene {stale}: render_config_changed', output)
+        self.assertEqual(self.rendered(profile='final'), ['02'])
+        self.assertEqual(self.merge(), (0, clips))
+
+
+class SettingsTest(RenderTestCase):
+    def test_precedence(self):
+        for arguments, expected in (
+                (('draft',), (854, 480, 15)), (('final',), (1920, 1080, 30)), (('final', None, None, 60), (1920, 1080, 60)),
+                (('final', None, (1280, 720)), (1280, 720, 30)), (('final', 'h'), (1920, 1080, 60)),
+                (('final', 'm'), (1280, 720, 30)), (('draft', 'k'), (3840, 2160, 60)), (('final', 'h', None, 30.0), (1920, 1080, 30)),
+                (('final', 'h', (1280, 720)), (1280, 720, 60)), (('draft', None, None, 29.97), (854, 480, 29.97))):
+            settings = render.render_settings(*arguments)
+            self.assertEqual((settings['width'], settings['height'], settings['fps']), expected)
+            self.assertEqual(settings['arguments'][2:], ['--resolution', '{},{}'.format(*expected), '--fps', str(expected[2])])
+
+    def test_invalid_settings_change_nothing(self):
+        self.scenes(1)
+        self.rendered()
+        before = self.manifest()
+        self.new_run()
+        for option, values in (('--fps', ('0', '-30', 'nan', 'inf', 'fast')), ('--quality', ('x',)),
+                               ('--resolution', ('1280', '1280,720', '-1280x720', '0x0', '1281x721', '1024x768', '1080x1920',
+                                                 '32768x18432', '1280.0x720'))):
+            for value in values:
+                with self.subTest(value), self.assertRaises(SystemExit) as stopped:
+                    self.render(f'{option}={value}', '--force')
+                self.assertEqual(stopped.exception.code, 2)
+        self.assertEqual((self.started(), self.manifest()), ([], before))
+        self.assertEqual(self.rendered(), [])
+
+    def test_equivalent_options_reuse_clips(self):
+        self.scenes(1)
+        self.rendered()
+        self.rendered(profile='final')
+        for options in (['--fps', '30'], ['--fps', '30.0', '--resolution', '1920x1080'], ['--quality', 'h', '--fps', '30'],
+                        ['--resolution', '1920x1080', '--fps', '30', '--quality', 'k']):
+            self.assertEqual(self.rendered(*options, profile='final'), [])
+        for options in (['--fps', '60'], ['--resolution', '1280x720']):
+            self.assertEqual(self.rendered(*options, profile='final'), ['01'])
+            self.assertEqual(self.reasons(), {'01': 'render_config_changed'})
+        self.assertEqual(self.rendered(), [], 'final settings must not affect drafts')
+
+    def test_settings_are_logged(self):
+        self.scenes(1)
+        self.rendered('--quality', 'h', '--fps', '30', profile='final')
+        events = [e for e in self.run_log.events()[0] if e['scene_id'] == '01']
+        for event in (events[0], next(e for e in events if e['event'] == 'finish')):
+            logged = event['metadata']
+            self.assertEqual((logged['effective_resolution'], str(logged['effective_fps']), logged['quality_preset']),
+                             ('1920x1080', '30', 'h'))
+
+
+@unittest.skipUnless(importlib.util.find_spec('manim') and shutil.which('bwrap') and shutil.which('ffprobe'),
+                     'needs Manim for this Python, bwrap and ffprobe')
+class ManimTest(unittest.TestCase):
+    def test_clips_have_the_requested_format(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        job = Path(temporary.name).resolve()
+        (job / 'scenes').mkdir()
+        (job / 'scenes/01.py').write_text('from manim import *\nclass Scene01(Scene):\n    def construct(self):\n'
+                                          '        self.play(Create(Square()), run_time=0.4)\n')
+        run = runlog.Run.create(job)
+
+        def command(*options):
+            result = subprocess.run([sys.executable, str(SCRIPTS / 'render.py'), '--job-dir', str(job), '--run-dir', str(run.dir),
+                                     *options], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout
+
+        def measured(path):
+            stream = video.stream(video.probe(path), 'video')
+            return stream['width'], stream['height'], stream['r_frame_rate'], int(stream['nb_frames'])
+
+        for options, expected in ((['draft'], (854, 480, '15/1', 6)), (['final', '--fps', '60'], (1920, 1080, '60/1', 24)),
+                                  (['final', '--resolution', '1280x720'], (1280, 720, '30/1', 12)),
+                                  (['final'], (1920, 1080, '30/1', 12))):
+            self.assertIn('1 rendered', command('--profile', *options))
+            self.assertEqual(measured(job / f'clips/{options[0]}/01.mp4'), expected)
+        logged = [e['metadata'] for e in run.events()[0] if e['event'] == 'finish'][-1]
+        self.assertEqual([logged[k] for k in ('effective_resolution', 'effective_fps', 'resolution', 'frame_rate', 'renderer')],
+                         ['1920x1080', 30, '1920x1080', '30/1', 'cairo'])
+        self.assertIn('1 reused', command('--profile', 'final', '--fps', '30'))
+        command('--profile', 'final', '--merge', str(job / 'out.mp4'))
+        self.assertEqual(measured(job / 'out.mp4'), (1920, 1080, '30/1', 12))
 
 
 class RegressionTest(RenderTestCase):

@@ -103,6 +103,8 @@ Every event has all of these fields. A value that is not available is null, neve
 - Reused clip: a `skipped` event with `cache_status` `hit`, the fingerprint, `clip_path`, `producing_run_id` and the earlier `render_ms`. It has no `elapsed_ms`, because nothing was rendered.
 - Render: a `metric` event with `cache_status` `miss`, `cache_miss_reason` and `cache_miss_details`. The start and terminal events of the attempt follow. A second `metric` event with the same `operation_id` has `output_validation` and the number of Manim animations. If the validation fails, the summary counts the render as failed.
 
+The events for a decision, a render and a merge have the requested settings: `effective_resolution`, `effective_fps` and, if used, `quality_preset`. `resolution` and `frame_rate` are the values that FFprobe measured in the output file.
+
 `cache_validation_ms` is the time to calculate the fingerprint and check the clip. "Avoided work" in the summary is an estimate from earlier render times, not a measured saving.
 
 `cache_config` is the setting of Manim's own cache: `enabled` or `disabled`. `cache_config_reason` is `default` (off), `requested` (`--manim-cache`) or `stateful_scene` (requested, but off because of random numbers or `dt` updaters). `manim_cached_animations` counts the reuse messages in Manim's log. CPU use, memory use and token counts are not recorded.
