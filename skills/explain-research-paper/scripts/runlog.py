@@ -29,7 +29,7 @@ RENDER_STAGES = ('render_draft', 'render_final')
 STAGES = ('setup', 'paper_ingestion', 'paper_analysis', 'lesson_planning', 'scene_generation', 'render_draft',
           'visual_qa', 'scene_repair', 'render_final', 'merge', 'final_validation', 'run')
 ERROR_TYPES = ('nonzero_exit', 'executable_not_found', 'permission_denied', 'interrupted', 'timeout',
-               'python_exception', 'unknown')
+               'python_exception', 'validation_failed', 'unknown')
 FIELDS = ('schema_version', 'timestamp', 'run_id', 'event_id', 'operation_id', 'stage', 'event', 'scene_id',
           'attempt', 'status', 'elapsed_ms', 'exit_code', 'error_type', 'log_path', 'command', 'metadata')
 RUN_OPERATION = 'run'
@@ -196,10 +196,10 @@ class Run:
             events = [e for e in self.parse(f)[0] if e['operation_id'] == operation_id]
             if not events:
                 raise RunlogError(f'Unknown operation: {operation_id}')
-            if len(events) > 1:
+            if any(e['event'] in ('finish', 'error') for e in events):
                 raise RunlogError(f'Operation already ended: {operation_id}')
             start = events[0]
-            if start['command'] is not None:
+            if start['log_path'] is not None:
                 raise RunlogError('An exec operation is ended only by its wrapper')
             elapsed = milliseconds(datetime.now(timezone.utc) - parse_time(start['timestamp']))
             failed = status != 'success'
@@ -357,7 +357,9 @@ def execute(run, args, command):
         try:
             run.append(event='start', status='running', metadata=metadata, **base)
             began = time.monotonic()
-            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            # Only the merge helper records nested steps. Generated scene code does not get the log location.
+            env = {**os.environ, 'RUNLOG_RUN_DIR': str(run.dir), 'RUNLOG_OPERATION_ID': base['operation_id']}
+            process = subprocess.Popen(command, env=env if args.stage == 'merge' else None, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                        start_new_session=os.name == 'posix')
             returncode = process.wait(args.timeout)
             handle_signals(signal.SIG_IGN)
@@ -405,6 +407,50 @@ def execute(run, args, command):
     return result
 
 
+@contextlib.contextmanager
+def nested(stage, step, command=None):
+    """Record one step of the exec operation that started this process, with its own attempt log."""
+    run = Run(os.environ['RUNLOG_RUN_DIR'])
+    attempt, log_path, log = run.open_log(stage, step)
+    base = dict(operation_id='op-' + uuid.uuid4().hex[:12], stage=stage, attempt=attempt,
+                log_path=log_path.relative_to(run.dir).as_posix(),
+                command=clean_command(command, run.job_dir) if command else None)
+    metadata = {'parent_operation_id': os.environ['RUNLOG_OPERATION_ID'], 'step': step}
+    run.append(event='start', status='running', metadata=metadata, **base)
+    began = time.monotonic()
+
+    def end(**fields):
+        run.append(elapsed_ms=round((time.monotonic() - began) * 1000), metadata=metadata, **fields, **base)
+
+    with log:
+        try:
+            yield log
+        except BaseException as e:
+            log.write(f'\n[runlog] {type(e).__name__}: {e}\n'.encode())
+            metadata['message'] = str(e)
+            code = None
+            if isinstance(e, subprocess.CalledProcessError):
+                code, error = e.returncode if e.returncode >= 0 else 128 - e.returncode, 'nonzero_exit'
+            elif isinstance(e, (KeyboardInterrupt, SystemExit)):
+                error = 'interrupted'
+            elif isinstance(e, FileNotFoundError):
+                error = 'executable_not_found'
+            elif isinstance(e, PermissionError):
+                error = 'permission_denied'
+            else:
+                error = 'validation_failed' if step == 'validation' else 'unknown'
+            end(event='error', status='interrupted' if error == 'interrupted' else 'failed', exit_code=code,
+                error_type=error)
+            raise
+    end(event='finish', status='success', exit_code=0 if step != 'validation' else None)
+
+
+def annotate(metadata):
+    """Add measured facts to the exec operation that started this process."""
+    Run(os.environ['RUNLOG_RUN_DIR']).append(
+        stage='merge', event='metric', operation_id=os.environ['RUNLOG_OPERATION_ID'], metadata=metadata)
+
+
 # --- Summary ----------------------------------------------------------------
 
 def collect_operations(events):
@@ -420,6 +466,8 @@ def collect_operations(events):
             op['metadata'] = {**op['metadata'], **event['metadata']}
             if op['elapsed_ms'] is not None:
                 op['end'] = op['begin'] + timedelta(milliseconds=op['elapsed_ms'])
+        elif key in operations and event['event'] == 'metric':
+            operations[key]['metadata'] = {**operations[key]['metadata'], **event['metadata']}
     return operations
 
 
@@ -472,11 +520,31 @@ def scene_summary(operations, scene):
     return result
 
 
+def merge_summary(operations, steps):
+    """Describe the latest merge. Its steps are parts of elapsed_ms, not additional time."""
+    merges = [op for op in operations if op['stage'] == 'merge']
+    if not merges:
+        return None
+    op = merges[-1]
+    result = {k: op[k] for k in ('operation_id', 'status', 'elapsed_ms', 'exit_code', 'log_path')}
+    result.update({k: op['metadata'].get(k) for k in (
+        'merge_strategy', 'fallback_reason', 'compatible', 'compatibility_reasons', 'compatibility_ms', 'ffmpeg_ms',
+        'validation_ms', 'merge_ms', 'input_count', 'input_bytes', 'missing_scene_numbers', 'output_bytes', 'duration_s',
+        'resolution', 'frame_rate', 'video_codec', 'has_audio')})
+    result['steps'] = [{'step': s['metadata']['step'], **{k: s[k] for k in (
+        'attempt', 'status', 'elapsed_ms', 'exit_code', 'error_type', 'log_path')}}
+        for s in steps if s['metadata']['parent_operation_id'] == op['operation_id']]
+    return result
+
+
 def summarize(run):
     events, malformed = run.events()
     by_id = collect_operations(events)
     run_op = by_id.pop(RUN_OPERATION, None)
-    operations = list(by_id.values())
+    recorded = list(by_id.values())
+    # A nested step runs inside its parent, so only the parent counts in stage and wall times.
+    operations = [op for op in recorded if not op['metadata'].get('parent_operation_id')]
+    steps = [op for op in recorded if op['metadata'].get('parent_operation_id')]
     scenes = [scene_summary(operations, s) for s in sorted({e['scene_id'] for e in events if e['scene_id']})]
     stages = [stage_summary(operations, events, s) for s in STAGES if s != 'run']
     outputs = [op['metadata'] for op in operations if op['stage'] == 'merge' and op['status'] == 'success']
@@ -486,7 +554,8 @@ def summarize(run):
     status = run_op['status'] if run_op else 'incomplete'
 
     def brief(op):
-        return {k: op[k] for k in ('operation_id', 'stage', 'scene_id', 'attempt', 'log_path')}
+        return {**{k: op[k] for k in ('operation_id', 'stage', 'scene_id', 'attempt', 'log_path')},
+                'step': op['metadata'].get('step')}
 
     def slowest(stage):
         ranked = [{'scene_id': s['scene_id'], 'elapsed_ms': s[stage]['successful_ms']} for s in scenes
@@ -505,17 +574,17 @@ def summarize(run):
             'scenes_observed': len(scenes), 'output_path': output.get('output_path'),
             'output_bytes': output.get('output_bytes'), 'output_duration_s': output.get('duration_s'),
             'malformed_lines': malformed, 'environment': run_op['metadata'] if run_op else {}},
-        'stages': stages, 'scenes': scenes,
+        'stages': stages, 'scenes': scenes, 'merge': merge_summary(operations, steps),
         'bottlenecks': {
             'slowest_draft_scenes': slowest('render_draft'), 'slowest_final_scenes': slowest('render_final'),
             'most_expensive_stages': sorted(
                 ({k: s[k] for k in ('stage', 'active_wall_ms', 'aggregate_ms')} for s in stages if s['measured']),
                 key=lambda s: -s['active_wall_ms'])[:5],
             'repeated_failures': [s['scene_id'] for s in scenes if s['failed_attempts'] > 1],
-            'incomplete_operations': [brief(op) for op in operations if op['status'] == 'incomplete']},
+            'incomplete_operations': [brief(op) for op in recorded if op['status'] == 'incomplete']},
         'failures': [{**brief(op), 'exit_code': op['exit_code'], 'error_type': op['error_type'],
                       'elapsed_ms': op['elapsed_ms']}
-                     for op in operations if op['status'] in ('failed', 'interrupted')],
+                     for op in recorded if op['status'] in ('failed', 'interrupted')],
         'warnings': [{'stage': e['stage'], 'scene_id': e['scene_id'], 'message': e['metadata'].get('message')}
                      for e in events if e['event'] == 'warning']}
 
@@ -533,7 +602,8 @@ def to_markdown(summary):
     def label(item):
         scene = f" scene {item['scene_id']}" if item['scene_id'] else ''
         attempt = f" attempt {item['attempt']}" if item['attempt'] else ''
-        return item['stage'] + scene + attempt
+        step = f" {item['step']}" if item['step'] else ''
+        return item['stage'] + step + scene + attempt
 
     run, slow = summary['run'], summary['bottlenecks']
     duration = run['output_duration_s']
@@ -561,6 +631,20 @@ def to_markdown(summary):
                          seconds(s['repair_ms']), shown(s['cache_config'] or s['cache_status']),
                          f"{s['final_status']} ({s['final_status_stage']})" if s['final_status'] else 'Not rendered']
                         for s in summary['scenes']])
+    merge = summary['merge']
+    if merge:
+        def size(value):
+            return 'Unavailable' if value is None else f'{value / 1e6:.2f} MB'
+
+        lines += ['## Merge', '', f"- Strategy: {shown(merge['merge_strategy'])}",
+                  f"- Time: {seconds(merge['elapsed_ms'])} (check {seconds(merge['compatibility_ms'])}, "
+                  f"FFmpeg {seconds(merge['ffmpeg_ms'])}, validation {seconds(merge['validation_ms'])})",
+                  f"- Input: {shown(merge['input_count'])} clips, {size(merge['input_bytes'])}",
+                  f"- Output: {size(merge['output_bytes'])}"]
+        if merge['fallback_reason']:
+            lines.append(f"- Fallback reason: {merge['fallback_reason']}")
+        lines += [f"- Step {s['step']} attempt {s['attempt']}: {s['error_type'] or s['status']}, "
+                  f"{seconds(s['elapsed_ms'])}, log {s['log_path']}" for s in merge['steps']] + ['']
     for title, key in (('Slowest draft scenes', 'slowest_draft_scenes'), ('Slowest final scenes', 'slowest_final_scenes')):
         if slow[key]:
             lines += [f'## {title}', '']

@@ -73,6 +73,7 @@ logs/<run-id>/
 ├── summary.json, summary.md          written by summary
 ├── <stage>/attempt-001.log           commands without a scene
 ├── <stage>/<scene>/attempt-001.log   commands for one scene
+├── merge/<step>/attempt-001.log      steps inside a merge: stream_copy, reencode, validation
 └── artifacts/                        diagnostic files that you want to keep
 ```
 
@@ -95,7 +96,7 @@ Every event has all of these fields. A value that is not available is null, neve
 | `status` | string/null | `running`, `success`, `failed`, `interrupted`, `skipped` |
 | `elapsed_ms` | integer/null | Measured time |
 | `exit_code` | integer/null | Exit status of the command |
-| `error_type` | string/null | `nonzero_exit`, `executable_not_found`, `permission_denied`, `interrupted`, `timeout`, `python_exception`, `unknown` |
+| `error_type` | string/null | `nonzero_exit`, `executable_not_found`, `permission_denied`, `interrupted`, `timeout`, `python_exception`, `validation_failed`, `unknown` |
 | `log_path` | string/null | Attempt log, relative to the run directory |
 | `command` | array/null | Sanitized arguments |
 | `metadata` | object | Other data, such as versions, source hash, resolution, clip size and duration |
@@ -103,6 +104,24 @@ Every event has all of these fields. A value that is not available is null, neve
 `finish` and `error` are terminal events. An operation without one is incomplete, and is never counted as successful. `python_exception` means that the command failed and its log contains a Python traceback.
 
 `cache_config` is `disabled` when the command has `--disable_caching`. `cache_status` is always `unknown`, because Manim gives no reliable machine-readable evidence. CPU use, memory use and token counts are not recorded.
+
+## Merge
+
+`video.py merge` compares the clips with FFprobe. Compatible clips are joined with FFmpeg stream copying, which is fast and keeps the original video quality. The output is approximately as large as all clips together, so it can be larger than a re-encoded file. The clips are re-encoded once to the format of the first clip if:
+
+- their streams differ, or essential stream data is unavailable
+- stream copying fails, or its output fails validation
+
+Bitrate, duration and file size do not affect the decision. A clip that cannot be read stops the merge with an error. If one clip has audio and another does not, the re-encoded clip gets a silent audio track.
+
+Validation reads metadata only. It checks size, frame rate, audio presence and duration, and for copied streams the number of frames. The duration tolerance is 0.1 s plus one video frame for each clip, plus 50 ms for each clip if there is audio. The new file replaces an existing output only after it passes.
+
+When `exec --stage merge` runs the helper, the helper adds more data to the log:
+
+- A `metric` event with the `operation_id` of the merge. Its metadata has `merge_strategy` (`stream_copy` or `reencode`, null if the merge failed), `fallback_reason`, `compatible`, `compatibility_reasons`, `compatibility_ms`, `ffmpeg_ms`, `validation_ms`, `merge_ms`, `video_codec` and `has_audio`.
+- Start and terminal events for each step. Their metadata has `step` and `parent_operation_id`. A step is part of its parent, so the summary does not add its time to stage or wall times. A failed step stays in "Failures" even if the fallback succeeds.
+
+`merge_ms` is the time inside the helper. `elapsed_ms` of the merge also includes the Python start.
 
 ## Times in the summary
 
