@@ -22,21 +22,28 @@ For other systems, see the [Manim installation guide](https://docs.manim.communi
 
 ## Install
 
-For Claude Code, clone the repository into your skills directory:
+Clone the repository and install Manim:
 
 ```sh
-git clone https://github.com/H4-MM-3R/explain-research-paper.git ~/.claude/skills/explain-research-paper
-cd ~/.claude/skills/explain-research-paper
+git clone https://github.com/H4-MM-3R/explain-research-paper.git
+cd explain-research-paper
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-For other agents that support `SKILL.md`, clone it into their skills directory instead.
+Claude Code finds the skill when you start it in this repository. To use the skill in every project, link it into your personal skills directory:
+
+```sh
+mkdir -p ~/.claude/skills
+ln -s "$PWD/skills/explain-research-paper" ~/.claude/skills/explain-research-paper
+```
+
+For other agents that support `SKILL.md`, link or copy `skills/explain-research-paper` into their skills directory.
 
 Activate the environment before starting your agent, so that `python -m manim` works:
 
 ```sh
-source ~/.claude/skills/explain-research-paper/.venv/bin/activate
+source <path-to-repository>/.venv/bin/activate
 ```
 
 ## Use
@@ -71,10 +78,14 @@ Check the video against the paper before relying on it.
 
 | Path | Purpose |
 | --- | --- |
-| `SKILL.md` | Workflow the agent follows |
-| `references/` | Setup notes and quality rules, read when needed |
-| `scripts/video.py` | Helper with `fetch`, `frames`, and `merge` commands (standard library only) |
-| `agents/openai.yaml` | Display name and description for OpenAI agents |
+| `skills/explain-research-paper/` | The skill |
+| `├── SKILL.md` | Workflow the agent follows |
+| `├── references/` | Setup notes, quality rules and logging reference, read when needed |
+| `├── scripts/video.py` | Helper with `fetch`, `frames`, and `merge` commands (standard library only) |
+| `├── scripts/runlog.py` | Run logs and timing summaries (standard library only) |
+| `└── agents/openai.yaml` | Display name and description for OpenAI agents |
+| `.claude/skills/` | Link that lets Claude Code find the skill in this repository |
+| `tests/` | Tests: `python -m unittest discover -s tests` |
 
 ## License
 
