@@ -19,14 +19,17 @@ Run it with the same Python that runs Manim, so that it can read the Manim versi
 <runlog> exec --run-dir <run> --stage paper_ingestion -- \
     python <skill>/scripts/video.py fetch <source> <job>
 
-# Extract frames for inspection.
+# Check the environment.
+<runlog> exec --run-dir <run> --stage setup -- ffmpeg -version
+
+# Extract frames. Do this before you start visual_qa, so that the time is not in two operations.
 <runlog> exec --run-dir <run> --stage visual_qa --scene 03 -- \
     python <skill>/scripts/video.py frames <draft.mp4> <frame-directory>
 
 # Record a fact that is not an operation. Types: warning, skipped, metric.
 <runlog> event --run-dir <run> --type skipped --stage render_draft --scene 02 --message "Clip exists"
 
-# End the run, then write the summaries.
+# End the run, then write the summaries. If there is no accepted video, add --status failed.
 <runlog> finish --run-dir <run> --operation-id run
 <runlog> summary --run-dir <run>
 ```
@@ -35,10 +38,39 @@ Run it with the same Python that runs Manim, so that it can read the Manim versi
 
 If the run fails, end it with `--status failed`, then write the summaries. `summary` also works on a run that did not end. You can run it again at any time.
 
+### Stage boundaries
+
+| Stage | Starts | Ends | Does not include |
+| --- | --- | --- | --- |
+| `setup` | before the environment checks | the environment is checked | fetching the paper |
+| `paper_ingestion` | before the paper is fetched | its text is available | interpretation |
+| `paper_analysis` | before you read the technical content | concepts, mechanisms, assumptions and evidence are known | lesson planning |
+| `lesson_planning` | before you design the sequence | `lesson.md` is complete | scene code |
+| `scene_generation` | before you write the first scene files | the files are ready to render | rendering |
+| `render_draft`, `render_final` | `render.py` starts Manim | Manim ends | clip checks (`cache_validation_ms`), inspection, merge |
+| `visual_qa` | immediately before you inspect clips or frames | the defects are known | corrections, renders, merge, final validation |
+| `scene_repair` | a defect is known | the corrected files are ready to render | rendering and inspection |
+| `merge` | the merge command starts | the video is validated and in place | review of the video |
+| `final_validation` | after the merge | the video is accepted or rejected | everything else |
+| `run` | `init` | `finish --operation-id run` | |
+
+A correction cycle has separate operations. Never keep one `visual_qa` open for the whole cycle:
+
+```text
+start visual_qa, inspect, finish     start scene_repair, edit, finish     render.py     start visual_qa, inspect, finish
+```
+
+A command that starts while a manual operation of another stage is open prints a warning.
+
+### End of the run
+
+`finish --operation-id run` refuses `success` with status 125 if an operation has not ended, the last merge did not succeed, the video is missing, or the last `final_validation` failed. Correct the problem or use `--status failed`. An earlier failure followed by a successful retry or merge fallback does not prevent `success`, and stays in "Failures". The check is mechanical: it says nothing about the quality of the lesson. A run without this command stays `incomplete`.
+
 ### Rules for `exec`
 
 - Put the wrapper outside the sandbox. The sandboxed code then does not need write access to the logs.
 - The wrapper does not use a shell. Pipes, redirections and `&&` do not work in the command.
+- Do not pipe the wrapper or `render.py` through `tail`, `head`, `grep` or `tee`. The shell then returns the status of the last command, and a failure looks like a success. The log still records the failure.
 - Do not redirect the output of the command. The wrapper writes stdout and stderr to the attempt log.
 - Use a new attempt number for each retry. If you omit `--attempt`, the wrapper takes the next free number. It refuses a number that is already used and does not run the command.
 - Use `scene_repair` for the time spent on a code change, not for the render after it.
@@ -94,6 +126,8 @@ Every event has all of these fields. A value that is not available is null, neve
 | `command` | array/null | Sanitized arguments |
 | `metadata` | object | Other data, such as versions, source hash, resolution, clip size and duration |
 
+The start event of the run has the environment: versions, operating system, CPU count, and `skill_version` (if `SKILL.md` declares one), `skill_commit`, `skill_modified` (uncommitted changes in the skill). A copied skill has no commit: `skill_commit` is null and `skill_commit_unavailable` gives the reason. The commit of another repository that contains the copy is not used.
+
 `finish` and `error` are terminal events. An operation without one is incomplete, and is never counted as successful. `python_exception` means that the command failed and its log contains a Python traceback.
 
 ## Clip reuse
@@ -123,17 +157,50 @@ Validation reads metadata only. It checks size, frame rate, audio presence and d
 When `exec --stage merge` runs the helper, the helper adds more data to the log:
 
 - A `metric` event with the `operation_id` of the merge. Its metadata has `merge_strategy` (`stream_copy` or `reencode`, null if the merge failed), `fallback_reason`, `compatible`, `compatibility_reasons`, `compatibility_ms`, `ffmpeg_ms`, `validation_ms`, `merge_ms`, `video_codec` and `has_audio`.
-- Start and terminal events for each step. Their metadata has `step` and `parent_operation_id`. A step is part of its parent, so the summary does not add its time to stage or wall times. A failed step stays in "Failures" even if the fallback succeeds.
+- Start and terminal events for each step. Their metadata has `step` and `parent_operation_id`. A step is part of its parent, so the summary does not add its time to the times of stages or the run. A failed step stays in "Failures" even if the fallback succeeds.
 
 `merge_ms` is the time inside the helper. `elapsed_ms` of the merge also includes the Python start.
 
 ## Times in the summary
 
-- **Wall time** (`active_wall_ms`): time with at least one operation running. Parallel renders count once.
-- **Aggregate work** (`aggregate_ms`): the sum of all operations. With parallel renders it is larger than the wall time.
-- **Interval** (`interval_ms`): first start to last end. It includes idle time between operations.
+For each stage:
 
-A stage without completed measurements is "Unmeasured".
+- **Active time** (`active_ms`): time with at least one operation of the stage. Parallel operations count once. Use this value to compare stages.
+- **Aggregate work** (`aggregate_ms`): the sum of all operations. With parallel renders it is larger than the active time.
+- **Span** (`span_ms`): first start to last end. It includes the time between operations, so it is not work time.
+- **Reliability** (`reliability`): `partial` if an operation has no valid duration or its events are inconsistent. `includes other stages` if a manual operation was open during another stage.
+
+Example: renders at 0–10, 2–12 and 20–25 s have 25 s of aggregate work, 17 s of active time and a span of 25 s.
+
+For the run:
+
+- `total_wall_ms`: start to end. Null if the run did not end.
+- `observed_ms`: the same, or start to the last event if the run did not end.
+- `measured_ms`: time with at least one operation of any stage.
+- `unmeasured_ms`: `observed_ms` minus `measured_ms`. The logger cannot know if this was reasoning, waiting or an unlogged command. It includes the time of incomplete operations.
+- `stage_overlap_ms`, `stage_overlaps`: time with operations of different stages, in total and for each pair. Such an overlap can be correct, for example frame extraction for one scene during the render of another.
+
+The times of stages do not add up to the run if stages overlap. A stage without completed measurements is "Unmeasured". An incomplete operation has no duration and is never counted as successful.
+
+`summary.json` has its own `schema_version`. Version 2 replaced `active_wall_ms` and `interval_ms` with the names above.
+
+### Diagnostics
+
+The summary reports problems in the log. It never changes, closes or corrects an event.
+
+| Type | Meaning |
+| --- | --- |
+| `suspicious_overlap` | A manual operation contains an operation of another stage, or an operation was open during a merge. Its duration is too long, and the correct value cannot be recovered. |
+| `validation_before_output` | `final_validation` started before a video was merged |
+| `completed_without_result` | The run is recorded as completed, but has open operations, no merged video or a failed final validation. Only older logs can have this. |
+| `orphan_terminal`, `duplicate_terminal`, `duplicate_start`, `missing_operation_id` | An event that does not fit its operation. It is ignored. The first start and the first terminal event count. |
+| `missing_elapsed`, `negative_elapsed`, `end_before_start`, `clock_mismatch` | A duration is missing or not reliable, usually after a change of the system clock |
+| `outside_run` | An operation is not inside the run |
+| `invalid_record`, `missing_run_start` | A line is not valid or has an unsupported schema version. All values can be partial. |
+
+To examine a run, read "Diagnostics", "Failures" and "Incomplete operations" in `summary.md`, then the attempt logs that they name.
+
+Logs of older versions stay readable. The summary uses the events as recorded, so the times of old operations with wrong boundaries stay wrong and are marked.
 
 ## Privacy
 

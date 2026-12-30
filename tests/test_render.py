@@ -574,6 +574,46 @@ class RegressionTest(RenderTestCase):
             self.assertEqual(self.render('--merge', str(self.job / 'out.mp4'), profile='final')[0], 0)
         merge.assert_called_once()
 
+    def test_failure_cannot_be_hidden_and_recovery_completes_the_run(self):
+        self.scenes(3)
+        self.scene('03', 'BROKEN')
+        output = self.job / 'explanation.mp4'
+        output.write_text('older valid video')
+
+        def merge():
+            return self.render('--merge', str(output), profile='final')[0]
+
+        with mock.patch.object(video, 'merge') as helper:
+            self.assertEqual(self.render(profile='final')[0], 1)
+            self.assertEqual(merge(), 2)
+            helper.assert_not_called()
+        error = next(e for e in self.run_log.events()[0] if e['event'] == 'error')
+        self.assertEqual((error['scene_id'], error['exit_code'], error['error_type']), ('03', 1, 'python_exception'))
+        with self.assertRaisesRegex(runlog.RunlogError, 'no final video'):
+            self.run_log.finish(runlog.RUN_OPERATION)
+        log = self.run_log.dir / error['log_path']
+        original = log.read_bytes()
+
+        self.scene('03', 'fixed')
+        self.assertEqual(self.render(profile='final')[0], 0)
+        self.assertEqual(self.started(), ['01', '02', '03', '03'])
+        main = runlog.main
+
+        def fake_merge(arguments):  # The clips are JSON files, so replace only the merge helper.
+            split = arguments.index('--')
+            return main([*arguments[:split], '--', sys.executable, '-c',
+                         'import sys; open(sys.argv[1], "w").write("new video")', str(output)])
+        with mock.patch.object(runlog, 'main', fake_merge), mock.patch.object(runlog, 'handle_signals'):
+            self.assertEqual(merge(), 0)
+        self.assertEqual(output.read_text(), 'new video')
+        self.run_log.finish(runlog.RUN_OPERATION)
+        summary = runlog.summarize(self.run_log)
+        self.assertEqual((summary['run']['status'], summary['diagnostics']), ('completed', []))
+        self.assertEqual([(f['scene_id'], f['exit_code'], f['attempt']) for f in summary['failures']], [('03', 1, 1)])
+        self.assertEqual(summary['render_cache']['render_final']['effective_resolution'], '1920x1080')
+        self.assertEqual(log.read_bytes(), original)
+        self.assertTrue(log.with_name('attempt-002.log').exists())
+
     def test_visual_repair(self):
         self.write('scenes/shared.py', 'GAP = 1')
         self.scenes(9)
@@ -596,7 +636,7 @@ class RegressionTest(RenderTestCase):
         self.assertEqual(len(hits), 7)
         self.assertEqual({(h['elapsed_ms'], h['metadata']['cache_status']) for h in hits}, {(None, 'hit')})
         text = runlog.to_markdown(runlog.summarize(self.run_log))
-        self.assertIn('| render_draft | 9 | 7 | 78% | 2 | 0 | 0 |', text)
+        self.assertIn('| render_draft | 854x480 at 15 fps | 9 | 7 | 78% | 2 | 0 | 0 |', text)
         self.assertIn('because of source_changed: 2', text)
 
         self.write('scenes/shared.py', 'GAP = 2')

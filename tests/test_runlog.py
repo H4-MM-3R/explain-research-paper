@@ -1,6 +1,7 @@
 """Tests for the skill's scripts/runlog.py. Small Python commands stand in for renders."""
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -8,6 +9,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent / 'skills' / 'explain-research-paper' / 'scripts'
@@ -40,6 +42,17 @@ class RunlogTest(unittest.TestCase):
 
     def render(self, code, *options, **kwargs):
         return self.cli(*self.exec_args(code, *options, **kwargs))
+
+    def merge(self, code='open(sys.argv[1], "w").write("video")'):
+        output = self.job / 'out.mp4'
+        return self.cli('exec', '--run-dir', self.run_dir, '--stage', 'merge', '--output', output, '--', sys.executable, '-c',
+                        f'import sys; {code}', output)
+
+    def start(self, stage):
+        return self.cli('start', '--run-dir', self.run_dir, '--stage', stage).stdout.strip()
+
+    def finish(self, operation, *options):
+        return self.cli('finish', '--run-dir', self.run_dir, '--operation-id', operation, *options)
 
     def events(self, **match):
         lines = (self.run_dir / 'events.jsonl').read_text(encoding='utf-8').splitlines()
@@ -105,7 +118,8 @@ class RunlogTest(unittest.TestCase):
             f.write(b'{"schema_version": 1, "time')
         self.assertEqual(self.render(OK).returncode, 0)
         summary, _ = self.summary()
-        self.assertEqual(summary['run']['malformed_lines'], 1)
+        self.assertEqual(summary['run']['invalid_records'], 1)
+        self.assertEqual([d['type'] for d in summary['diagnostics']], ['invalid_record'])
         self.assertEqual(summary['scenes'][0]['final_status'], 'success')
 
     # Subprocess wrapper
@@ -196,7 +210,8 @@ class RunlogTest(unittest.TestCase):
         stage = next(s for s in summary['stages'] if s['stage'] == 'render_draft')
         self.assertEqual(stage['successful'], len(scenes))
         self.assertGreaterEqual(stage['aggregate_ms'], 1500 * len(scenes))
-        self.assertLess(stage['active_wall_ms'], stage['aggregate_ms'])
+        self.assertLess(stage['active_ms'], stage['aggregate_ms'])
+        self.assertEqual(summary['diagnostics'], [])
 
     # Metadata and privacy
 
@@ -254,19 +269,6 @@ class RunlogTest(unittest.TestCase):
         self.cli('finish', '--run-dir', self.run_dir, '--operation-id', 'run', '--status', 'failed')
         self.assertEqual(self.summary()[0]['run']['status'], 'failed')
 
-    def test_wall_time_counts_overlap_once(self):
-        run = runlog.Run(self.run_dir)
-        # Seconds: 0-10 and 5-15 overlap, 20-25 is separate.
-        with open(run.events_path, 'a') as f:
-            for i, (begin, end) in enumerate(((0, 10), (5, 15), (20, 25))):
-                base = dict(dict.fromkeys(runlog.FIELDS), stage='render_final', scene_id=f'0{i}', attempt=1,
-                            operation_id=f'op-{i}', metadata={})
-                f.write(json.dumps({**base, 'event': 'start', 'timestamp': f'2026-01-01T00:00:{begin:02}Z'}) + '\n')
-                f.write(json.dumps({**base, 'event': 'finish', 'timestamp': f'2026-01-01T00:00:{end:02}Z',
-                                    'status': 'success', 'elapsed_ms': (end - begin) * 1000}) + '\n')
-        stage = next(s for s in runlog.summarize(run)['stages'] if s['stage'] == 'render_final')
-        self.assertEqual((stage['aggregate_ms'], stage['active_wall_ms'], stage['interval_ms']), (25000, 20000, 25000))
-
     def test_scene_3_failure_survives_a_successful_retry(self):
         for scene in ('01', '02'):
             self.assertEqual(self.render(f'print("original {scene}")', scene=scene).returncode, 0)
@@ -274,7 +276,8 @@ class RunlogTest(unittest.TestCase):
         self.assertEqual(failed.returncode, 1)
         original = self.log('03', 1).read_bytes()
         self.assertEqual(self.render('print("fixed")', '--attempt', '2', scene='03').returncode, 0)
-        self.cli('finish', '--run-dir', self.run_dir, '--operation-id', 'run')
+        self.assertEqual(self.merge().returncode, 0)
+        self.assertEqual(self.finish('run').returncode, 0)
 
         self.assertEqual(self.log('03', 1).read_bytes(), original)
         self.assertIn(b'SCENE3-DIAGNOSTIC', original)
@@ -291,6 +294,253 @@ class RunlogTest(unittest.TestCase):
         self.assertEqual([(f['scene_id'], f['attempt'], f['exit_code'], f['log_path']) for f in summary['failures']],
                          [('03', 1, 1, 'render_draft/03/attempt-001.log')])
         self.assertIn('render_draft/03/attempt-001.log', text)
+
+    # Completion and failures
+
+    def test_run_is_completed_only_with_an_accepted_video(self):
+        def refused(text):
+            result = self.finish('run')
+            self.assertEqual(result.returncode, 125)
+            self.assertIn(text, result.stderr)
+
+        refused('no final video')
+        self.merge('sys.exit(3)')
+        refused('last merge did not succeed')
+        self.merge()
+        operation = self.start('final_validation')
+        refused(f'{operation} has not ended')
+        self.finish(operation, '--status', 'failed')
+        refused('final validation did not succeed')
+        self.finish(self.start('final_validation'))
+        (self.job / 'out.mp4').rename(self.job / 'other.mp4')
+        refused('final video is missing')
+        (self.job / 'other.mp4').rename(self.job / 'out.mp4')
+        self.assertEqual(self.finish('run').returncode, 0)
+        summary, _ = self.summary()
+        self.assertEqual((summary['run']['status'], len(summary['failures']), summary['diagnostics']), ('completed', 2, []))
+
+    def test_open_manual_stage_gives_a_warning(self):
+        operation = self.start('visual_qa')
+        for result in (self.render(OK), self.merge(), self.cli('start', '--run-dir', self.run_dir, '--stage', 'scene_repair')):
+            self.assertEqual(result.returncode, 0)
+            self.assertIn(f'visual_qa {operation} is still open', result.stderr)
+        self.finish(operation)
+        self.assertNotIn('visual_qa', self.render(OK).stderr)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX shell')
+    def test_output_filter_cannot_hide_a_failure_from_the_log(self):
+        code = 'print("DIAGNOSTIC"); raise SystemExit(9)'
+        command = [sys.executable, str(SCRIPTS / 'runlog.py'), *map(str, self.exec_args(code))]
+        self.assertEqual(self.render(code).returncode, 9)
+        filtered = subprocess.run(['sh', '-c', '"$@" 2>&1 | tail -n 1', 'sh', *command], capture_output=True, text=True)
+        self.assertEqual(filtered.returncode, 0, 'the shell returns the status of tail')
+        self.assertIn('exit 9', filtered.stdout)
+        self.assertIn('DIAGNOSTIC', self.log(attempt=2).read_text())
+        self.assertEqual([e['exit_code'] for e in self.events(event='error')], [9, 9])
+        self.assertEqual(self.finish('run').returncode, 125)
+
+    def test_skill_version(self):
+        def environment(name, version=''):
+            skill = self.job / name / 'skill'
+            shutil.copytree(SCRIPTS, skill / 'scripts', ignore=shutil.ignore_patterns('__pycache__'))
+            (skill / 'SKILL.md').write_text(f'---\nname: x\n{version}---\n')
+            code = f'import sys, json; sys.path.insert(0, {str(skill / "scripts")!r}); import runlog; print(json.dumps(runlog.environment()))'
+            return skill, lambda **env: json.loads(subprocess.run(
+                [sys.executable, '-B', '-c', code], capture_output=True, text=True, check=True, env={**os.environ, **env}).stdout)
+
+        skill, read = environment('copied', 'version: 1.2\n')
+        without = read(PATH='')
+        self.assertEqual((without['skill_version'], without['skill_commit'], without['skill_commit_unavailable']),
+                         ('1.2', None, 'Git is not installed'))
+        if not shutil.which('git'):
+            self.skipTest('needs Git')
+
+        def git(*args):
+            return subprocess.run(['git', '-C', str(skill.parent), '-c', 'user.name=x', '-c', 'user.email=x@example.org', *args],
+                                  capture_output=True, text=True, check=True).stdout.strip()
+
+        git('init', '-q')
+        git('commit', '-q', '--allow-empty', '-m', 'unrelated project')
+        other = read()
+        self.assertEqual((other['skill_commit'], other['skill_modified']), (None, None))
+        self.assertIn('no Git repository', other['skill_commit_unavailable'])
+        git('add', '.')
+        git('commit', '-q', '-m', 'skill')
+        known = read()
+        self.assertEqual((known['skill_commit'], known['skill_modified'], known['skill_commit_unavailable']),
+                         (git('rev-parse', 'HEAD'), False, None))
+        (skill / 'SKILL.md').write_text('changed')
+        self.assertTrue(read()['skill_modified'])
+
+
+class TimingTest(unittest.TestCase):
+    """Synthetic logs. Times are in seconds after the start of the run."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.run_log = runlog.Run.create(Path(temporary.name))
+        self.run_log.events_path.write_text('')
+        self.count = 0
+
+    def event(self, second, stage, event, operation, **fields):
+        fields = {'metadata': {}, **fields}
+        line = {**dict.fromkeys(runlog.FIELDS), 'schema_version': 1, 'stage': stage, 'event': event, 'operation_id': operation,
+                'timestamp': runlog.format_time(datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=second)), **fields}
+        with open(self.run_log.events_path, 'a') as f:
+            f.write(json.dumps(line) + '\n')
+
+    def operation(self, stage, begin, end, scene=None, operation=None, **fields):
+        self.count += 1
+        operation = operation or f'op-{self.count}'
+        if scene or stage == 'merge':
+            fields = {'log_path': f'{stage}/{self.count}.log', **fields}
+        self.event(begin, stage, 'start', operation, scene_id=scene, **fields)
+        if end is not None:
+            self.event(end, stage, 'finish', operation, scene_id=scene, status='success', elapsed_ms=(end - begin) * 1000, **fields)
+        return operation
+
+    def summary(self):
+        before = self.run_log.events_path.read_bytes()
+        runlog.write_summary(self.run_log)
+        self.assertEqual(self.run_log.events_path.read_bytes(), before, 'the evidence must not change')
+        summary = json.loads((self.run_log.dir / 'summary.json').read_text())
+        summary['stages'] = {s['stage']: s for s in summary['stages']}
+        return summary
+
+    def times(self, summary, stage):
+        return tuple(None if v is None else v / 1000 for v in map(summary['stages'][stage].get, ('active_ms', 'aggregate_ms', 'span_ms')))
+
+    def diagnostics(self, summary):
+        return [(d['type'], d['operation_id']) for d in summary['diagnostics']]
+
+    def generation(self):
+        for stage, begin, end, *scene in (
+                ('run', 0, 100), ('paper_analysis', 0, 10), ('lesson_planning', 10, 20), ('scene_generation', 20, 30),
+                ('render_draft', 30, 45, '01'), ('render_draft', 32, 47, '02'), ('visual_qa', 47, 55), ('scene_repair', 55, 60),
+                ('render_draft', 60, 65, '02'), ('visual_qa', 65, 70), ('render_final', 70, 85, '01'),
+                ('render_final', 72, 87, '02'), ('merge', 87, 90), ('final_validation', 90, 95)):
+            self.operation(stage, begin, end, *scene, operation='run' if stage == 'run' else None)
+
+    def test_mandatory_timeline(self):
+        self.generation()
+        summary = self.summary()
+        run = summary['run']
+        self.assertEqual([run[k] for k in ('total_wall_ms', 'measured_ms', 'unmeasured_ms', 'stage_overlap_ms')],
+                         [100000, 95000, 5000, 0])
+        self.assertEqual(self.times(summary, 'render_draft'), (22, 35, 35))
+        self.assertEqual(self.times(summary, 'visual_qa'), (13, 13, 23))
+        self.assertEqual(self.times(summary, 'render_final'), (17, 30, 17))
+        self.assertEqual(self.times(summary, 'merge'), (3, 3, 3))
+        self.assertEqual((summary['diagnostics'], summary['stage_overlaps']), ([], []))
+
+    def test_visual_qa_that_stays_open_is_reported(self):
+        self.generation()
+        wrong = self.operation('visual_qa', 65, 90)
+        summary = self.summary()
+        self.assertEqual(self.diagnostics(summary), [('suspicious_overlap', wrong)])
+        self.assertIn('render_final (17.0 s), merge (3.0 s)', summary['diagnostics'][0]['message'])
+        self.assertIn({'stages': ['visual_qa', 'merge'], 'overlap_ms': 3000}, summary['stage_overlaps'])
+        self.assertEqual(summary['run']['stage_overlap_ms'], 20000)
+        self.assertEqual(self.times(summary, 'merge'), (3, 3, 3))
+        self.assertEqual(self.times(summary, 'visual_qa'), (33, 38, 43), 'recorded values, without a correction')
+        self.assertEqual(summary['stages']['visual_qa']['reliability'], ['includes other stages'])
+        self.assertIn('suspicious_overlap: visual_qa', (self.run_log.dir / 'summary.md').read_text())
+
+    def test_steps_are_not_counted_twice(self):
+        self.operation('run', 0, 20, operation='run')
+        parent = self.operation('merge', 0, 10)
+        for begin, end in ((1, 7), (7, 9)):
+            self.operation('merge', begin, end, metadata={'parent_operation_id': parent, 'step': 'x'})
+        self.operation('merge', 12, 14, metadata={'parent_operation_id': 'op-unknown'})
+        summary = self.summary()
+        self.assertEqual(self.times(summary, 'merge'), (12, 12, 14), 'a step without its parent is not hidden')
+        self.assertEqual(summary['run']['unmeasured_ms'], 8000)
+
+    def test_concurrent_work_is_not_suspicious(self):
+        self.operation('run', 0, 30, operation='run')
+        self.operation('render_draft', 0, 10, '01')
+        self.operation('render_draft', 0, 20, '02')
+        self.operation('visual_qa', 11, 12, '01')  # Frame extraction while another scene renders.
+        self.operation('merge', 20, 25)
+        summary = self.summary()
+        self.assertEqual((summary['diagnostics'], summary['run']['stage_overlap_ms']), ([], 1000))
+
+    def test_incomplete_run_and_operation(self):
+        self.event(0, 'run', 'start', 'run')
+        self.operation('render_draft', 0, 10, '01')
+        self.operation('render_draft', 5, None, '02')
+        self.event(30, 'render_draft', 'warning', None)
+        summary = self.summary()
+        run = summary['run']
+        self.assertEqual([run[k] for k in ('status', 'total_wall_ms', 'observed_ms', 'measured_ms', 'unmeasured_ms', 'incomplete_operations')],
+                         ['incomplete', None, 30000, 10000, 20000, 1])
+        self.assertEqual(self.times(summary, 'render_draft'), (10, 10, 10))
+        self.assertEqual(summary['stages']['render_draft']['reliability'], ['partial'])
+
+    def test_inconsistent_events_are_reported(self):
+        self.event(0, 'run', 'start', 'run')
+        first = self.operation('setup', 1, 2)
+        self.event(1, 'setup', 'start', first)
+        self.event(9, 'setup', 'error', first, status='failed', elapsed_ms=8000)
+        self.event(3, 'merge', 'finish', 'op-orphan', status='success', elapsed_ms=5)
+        self.event(10, 'paper_analysis', 'start', 'op-back')
+        self.event(8, 'paper_analysis', 'finish', 'op-back', status='success', elapsed_ms=-2000)
+        self.event(10, 'lesson_planning', 'start', 'op-none')
+        self.event(12, 'lesson_planning', 'finish', 'op-none', status='success')
+        self.event(10, 'scene_repair', 'start', 'op-slept')
+        self.event(40, 'scene_repair', 'finish', 'op-slept', status='success', elapsed_ms=1000)
+        self.event(50, 'run', 'finish', 'run', status='success', elapsed_ms=50000)
+        self.operation('visual_qa', 49, 60)
+        summary = self.summary()
+        self.assertEqual(self.diagnostics(summary), [
+            ('duplicate_start', first), ('duplicate_terminal', first), ('orphan_terminal', 'op-orphan'),
+            ('end_before_start', 'op-back'), ('negative_elapsed', 'op-back'), ('missing_elapsed', 'op-none'),
+            ('clock_mismatch', 'op-slept'), ('outside_run', 'op-2'), ('completed_without_result', 'run')])
+        self.assertEqual(self.times(summary, 'setup'), (1, 1, 1))
+        self.assertEqual((summary['stages']['setup']['failed'], self.times(summary, 'paper_analysis')), (0, (None,) * 3))
+
+    def test_invalid_records_do_not_prevent_a_summary(self):
+        self.operation('setup', 0, 1)
+        self.event(2, 'setup', 'start', 'op-new', schema_version=2)
+        self.event(3, 'setup', 'start', 'op-x', timestamp=None)
+        self.event(3, 'setup', 'start', 'op-y', timestamp='2026-01-01T00:00:00')
+        with open(self.run_log.events_path, 'a') as f:
+            f.write('5\n{"schema_version": 1}\n{"cut')
+        summary = self.summary()
+        self.assertEqual([d['type'] for d in summary['diagnostics']], ['invalid_record'] * 6 + ['missing_run_start'])
+        self.assertIn('line 3: unsupported schema version 2', summary['diagnostics'][0]['message'])
+        self.assertEqual((summary['run']['invalid_records'], self.times(summary, 'setup')), (6, (1, 1, 1)))
+        self.run_log.events_path.write_text('')
+        self.assertIsNone(self.summary()['run']['observed_ms'])
+
+    def test_older_events_without_newer_fields(self):
+        self.operation('run', 0, 9, operation='run')
+        for event in ('start', 'finish'):
+            with open(self.run_log.events_path, 'a') as f:
+                f.write(json.dumps({'schema_version': 1, 'timestamp': '2026-01-01T00:00:05Z', 'stage': 'visual_qa', 'event': event,
+                                    'operation_id': 'op-old', 'status': 'success', 'elapsed_ms': 0}) + '\n')
+        summary = self.summary()
+        self.assertEqual(self.times(summary, 'visual_qa'), (0, 0, 0))
+        self.assertIsNone(summary['render_cache']['render_final'])
+
+    def test_validation_before_the_video(self):
+        self.operation('run', 0, 30, operation='run')
+        early = self.operation('final_validation', 1, 2)
+        self.operation('merge', 3, 4)
+        self.operation('final_validation', 5, 6)
+        self.assertEqual(self.diagnostics(self.summary()), [('validation_before_output', early)])
+
+    def test_large_log_is_summarized_quickly(self):
+        lines = []
+        for i in range(10000):
+            base = {'schema_version': 1, 'stage': ('render_draft', 'visual_qa')[i % 2], 'operation_id': f'op-{i}', 'scene_id': f'{i % 20:02}',
+                    'timestamp': f'2026-01-01T{i // 3600:02}:{i // 60 % 60:02}:{i % 60:02}Z', 'log_path': None if i % 2 else 'x'}
+            lines += [json.dumps({**base, 'event': 'start'}), json.dumps({**base, 'event': 'finish', 'status': 'success', 'elapsed_ms': 900})]
+        self.run_log.events_path.write_text('\n'.join(lines) + '\n')
+        began = time.monotonic()
+        self.assertEqual(self.times(self.summary(), 'render_draft')[1], 4500)
+        self.assertLess(time.monotonic() - began, 10)
 
 
 if __name__ == '__main__':

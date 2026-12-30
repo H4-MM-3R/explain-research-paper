@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
 import hashlib
+import itertools
 import json
 import os
 import platform
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -25,6 +28,7 @@ except ImportError:  # Windows
     import msvcrt
 
 SCHEMA_VERSION = 1
+SUMMARY_VERSION = 2
 RENDER_STAGES = ('render_draft', 'render_final')
 STAGES = ('setup', 'paper_ingestion', 'paper_analysis', 'lesson_planning', 'scene_generation', 'render_draft',
           'visual_qa', 'scene_repair', 'render_final', 'merge', 'final_validation', 'run')
@@ -33,6 +37,7 @@ ERROR_TYPES = ('nonzero_exit', 'executable_not_found', 'permission_denied', 'int
 FIELDS = ('schema_version', 'timestamp', 'run_id', 'event_id', 'operation_id', 'stage', 'event', 'scene_id',
           'attempt', 'status', 'elapsed_ms', 'exit_code', 'error_type', 'log_path', 'command', 'metadata')
 RUN_OPERATION = 'run'
+TOLERANCE = timedelta(milliseconds=50)  # Smaller overlaps come from rounding and process starts.
 # Wrapper exit statuses, following timeout(1) and env(1).
 EXIT_TIMEOUT, EXIT_WRAPPER, EXIT_CANNOT_RUN, EXIT_NOT_FOUND = 124, 125, 126, 127
 
@@ -165,17 +170,27 @@ class Run:
 
     @staticmethod
     def parse(f):
-        """Return valid events and the number of malformed lines, such as a line cut by a crash."""
+        """Return the usable events, and a description of every other line, such as a line cut by a crash."""
         f.seek(0)
-        events, malformed = [], 0
-        for line in f:
+        events, invalid = [], []
+        for number, line in enumerate(f, 1):
             try:
                 event = json.loads(line)
-                parse_time(event['timestamp'])
+                if event['schema_version'] != SCHEMA_VERSION:
+                    raise ValueError(f"unsupported schema version {event['schema_version']}")
+                if parse_time(event['timestamp']).tzinfo is None:
+                    raise ValueError('timestamp without time zone')
+                event = {**dict.fromkeys(FIELDS), **event, 'metadata': event.get('metadata') or {}}
+                if event['stage'] not in STAGES or not isinstance(event['metadata'], dict):
+                    raise ValueError('unknown stage or invalid metadata')
                 events.append(event)
-            except (ValueError, KeyError, TypeError, AttributeError):
-                malformed += 1
-        return events, malformed
+            except json.JSONDecodeError:
+                invalid.append(f'line {number}: not valid JSON')
+            except KeyError as e:
+                invalid.append(f'line {number}: no {e.args[0]}')
+            except (ValueError, TypeError, AttributeError) as e:
+                invalid.append(f'line {number}: {e}')
+        return events, invalid
 
     def write(self, f, fields):
         event = dict.fromkeys(FIELDS)
@@ -201,13 +216,22 @@ class Run:
 
     def start(self, stage, scene=None):
         operation_id = 'op-' + uuid.uuid4().hex[:12]
+        self.warn_open(stage)
         self.append(stage=stage, event='start', scene_id=scene, status='running', operation_id=operation_id)
         return operation_id
+
+    def warn_open(self, stage):
+        """Point out manual operations of other stages that would include the time of this one."""
+        for op in collect_operations(self.events()[0])[0].values():
+            if op['status'] == 'incomplete' and op['log_path'] is None and op['stage'] not in ('run', stage):
+                print(f"[runlog] Warning: {op['stage']} {op['operation_id']} is still open while {stage} starts. "
+                      'If its work is done, finish it first.', file=sys.stderr)
 
     def finish(self, operation_id, status='success', error_type=None, metadata=None):
         """End a manual operation. Elapsed time comes from the recorded boundaries."""
         with self.locked() as f:
-            events = [e for e in self.parse(f)[0] if e['operation_id'] == operation_id]
+            all_events = self.parse(f)[0]
+            events = [e for e in all_events if e['operation_id'] == operation_id]
             if not events:
                 raise RunlogError(f'Unknown operation: {operation_id}')
             if any(e['event'] in ('finish', 'error') for e in events):
@@ -215,6 +239,10 @@ class Run:
             start = events[0]
             if start['log_path'] is not None:
                 raise RunlogError('An exec operation is ended only by its wrapper')
+            if operation_id == RUN_OPERATION and status == 'success':
+                problems = completion_problems(top_level(collect_operations(all_events)[0]), self.job_dir)
+                if problems:
+                    raise RunlogError(f'The run is not complete: {"; ".join(problems)}. Correct this, or use --status failed.')
             elapsed = milliseconds(datetime.now(timezone.utc) - parse_time(start['timestamp']))
             failed = status != 'success'
             return self.write(f, dict(
@@ -259,9 +287,17 @@ def environment():
     skill = str(Path(__file__).resolve().parent.parent)
     # Ignore a parent repository that does not track the skill.
     tracked = tool_output('git', '-C', skill, 'ls-files', '--error-unmatch', 'SKILL.md') is not None
-    commit = tool_output('git', '-C', skill, 'describe', '--always', '--dirty', '--abbrev=40', '--exclude=*')
+    commit = tool_output('git', '-C', skill, 'rev-parse', 'HEAD') if tracked else None
+    changes = tool_output('git', '-C', skill, 'status', '--porcelain', '--', '.') if tracked else None
+    reason = None if commit else 'no Git repository tracks the skill' if shutil.which('git') else 'Git is not installed'
+    try:
+        header = Path(skill, 'SKILL.md').read_text(encoding='utf-8').split('---')[1]
+    except (OSError, IndexError, UnicodeError):
+        header = ''
+    version = re.search(r'^version:\s*["\']?([^\s"\']+)', header, re.MULTILINE)
     return {'os': platform.platform(), 'python_version': platform.python_version(), 'cpu_count': os.cpu_count(),
-            'skill_commit': commit if tracked else None, 'manim_version': manim,
+            'skill_version': version[1] if version else None, 'skill_commit': commit,
+            'skill_modified': None if changes is None else bool(changes), 'skill_commit_unavailable': reason, 'manim_version': manim,
             'ffmpeg_version': ffmpeg[1] if ffmpeg else None}
 
 
@@ -360,6 +396,7 @@ def execute(run, args, command):
     """Run a command, stream its output to a new attempt log and return its exit status."""
     metadata = {**input_metadata(args.stage, command, args, run), **dict(args.meta)}
     state_before = file_state(args.output)
+    run.warn_open(args.stage)
     attempt, log_path, log = run.open_log(args.stage, args.scene, args.attempt)
     base = dict(operation_id=args.operation_id or 'op-' + uuid.uuid4().hex[:12], stage=args.stage, scene_id=args.scene, attempt=attempt,
                 log_path=log_path.relative_to(run.dir).as_posix(), command=clean_command(command, run.job_dir))
@@ -467,24 +504,71 @@ def annotate(metadata):
 
 # --- Summary ----------------------------------------------------------------
 
+def problem(kind, message, source=None):
+    return {'type': kind, **{k: source[k] if source else None for k in ('stage', 'scene_id', 'operation_id')}, 'message': message}
+
+
 def collect_operations(events):
-    """Join start and terminal events. An operation without a terminal event stays incomplete."""
-    operations = {}
+    """Join start and terminal events. Return the operations by ID, and the inconsistencies.
+
+    An operation without a terminal event stays incomplete. The first start and the first terminal event count.
+    """
+    operations, problems = {}, []
     for event in events:
-        key = event['operation_id']
-        if key and event['event'] == 'start':
-            operations[key] = {**event, 'status': 'incomplete', 'begin': parse_time(event['timestamp']), 'end': None}
-        elif key in operations and event['event'] in ('finish', 'error'):
-            op = operations[key]
-            op.update({k: event[k] for k in ('status', 'elapsed_ms', 'exit_code', 'error_type')})
+        kind, op = event['event'], operations.get(event['operation_id'])
+        if kind == 'start':
+            if op or not event['operation_id']:
+                problems.append(problem('duplicate_start' if op else 'missing_operation_id', 'start event ignored', event))
+                continue
+            operations[event['operation_id']] = {**event, 'status': 'incomplete', 'elapsed_ms': None, 'end': None,
+                                                 'begin': parse_time(event['timestamp']), 'terminal': False}
+        elif kind in ('finish', 'error'):
+            if not op or op['terminal']:
+                problems.append(problem('duplicate_terminal' if op else 'orphan_terminal', f'{kind} event ignored', event))
+                continue
+            op.update({k: event[k] for k in ('status', 'exit_code', 'error_type')}, terminal=True)
             op['metadata'] = {**op['metadata'], **event['metadata']}
-            if op['elapsed_ms'] is not None:
-                op['end'] = op['begin'] + timedelta(milliseconds=op['elapsed_ms'])
-        elif key in operations and event['event'] == 'metric':
-            operations[key]['metadata'] = {**operations[key]['metadata'], **event['metadata']}
+            elapsed = event['elapsed_ms']
+            recorded = milliseconds(parse_time(event['timestamp']) - op['begin'])
+            if recorded < 0:
+                problems.append(problem('end_before_start', f'the terminal event is {-recorded} ms before the start', event))
+            if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)):
+                problems.append(problem('missing_elapsed', 'no measured duration', event))
+            elif elapsed < 0:
+                problems.append(problem('negative_elapsed', f'duration of {elapsed} ms ignored', event))
+            else:
+                op.update(elapsed_ms=elapsed, end=op['begin'] + timedelta(milliseconds=elapsed))
+                if recorded >= 0 and abs(recorded - elapsed) > 5000:  # Reading the output takes less time than this.
+                    problems.append(problem('clock_mismatch', f'measured {elapsed} ms, but {recorded} ms between the '
+                                            'timestamps; the system clock changed or the computer slept', event))
+        elif op and kind == 'metric':
+            op['metadata'] = {**op['metadata'], **event['metadata']}
             if event['metadata'].get('output_validation') == 'failed':  # Manim ended normally, but the clip is unusable.
-                operations[key].update(status='failed', error_type='validation_failed')
-    return operations
+                op.update(status='failed', error_type='validation_failed')
+    return operations, problems
+
+
+def top_level(operations):
+    """Leave out the steps of other recorded operations: their time is part of the parent."""
+    return [op for key, op in operations.items()
+            if key != RUN_OPERATION and op['metadata'].get('parent_operation_id') not in operations]
+
+
+def completion_problems(operations, job_dir=None):
+    """Return the reasons why the run has no accepted result. With job_dir, also look for the video."""
+    problems = [f"{op['stage']} {op['operation_id']} has not ended" for op in operations if op['status'] == 'incomplete']
+    merges = [op for op in operations if op['stage'] == 'merge']
+    if not merges or merges[-1]['status'] != 'success':
+        problems.append('the last merge did not succeed' if merges else 'no final video was merged')
+    elif job_dir:
+        path = merges[-1]['metadata'].get('output_path')
+        output = job_dir / Path(path).expanduser() if path else None
+        if not output or not output.is_file() or not output.stat().st_size:
+            problems.append(f'the final video is missing: {path or "the merge has no --output"}')
+    checks = [op for op in operations if op['stage'] == 'final_validation']
+    if checks and checks[-1]['status'] in ('failed', 'interrupted'):
+        problems.append('the last final validation did not succeed')
+    return problems
 
 
 def total(values):
@@ -492,30 +576,95 @@ def total(values):
     return sum(values) if values else None
 
 
-def active_wall(operations):
-    """Time with at least one operation running. Overlapping operations count once."""
-    spans = sorted((op['begin'], op['end']) for op in operations if op['end'])
-    if not spans:
-        return None
-    result, (begin, end) = timedelta(), spans[0]
-    for b, e in spans[1:]:
-        if b > end:
-            result, begin = result + (end - begin), b
-        end = max(end, e)
-    return milliseconds(result + end - begin)
+def union(spans):
+    """Merge overlapping (begin, end) pairs."""
+    result = []
+    for begin, end in sorted(spans):
+        if result and begin <= result[-1][1]:
+            result[-1][1] = max(result[-1][1], end)
+        else:
+            result.append([begin, end])
+    return result
 
 
-def stage_summary(operations, events, stage):
+def length(spans):
+    return milliseconds(sum((end - begin for begin, end in spans), timedelta()))
+
+
+def stage_summary(operations, events, problems, stage):
     ops = [op for op in operations if op['stage'] == stage]
-    ended = [op for op in ops if op['end']]
+    timed = [op for op in ops if op['end']]
+    spans = union((op['begin'], op['end']) for op in timed)
+    kinds = {p['type'] for p in problems if p['stage'] == stage}
+    notes = []
+    if len(timed) < len(ops) or kinds - {'suspicious_overlap'}:
+        notes.append('partial')
+    if 'suspicious_overlap' in kinds:
+        notes.append('includes other stages')
     return {
-        'stage': stage, 'measured': bool(ended), 'operations': len(ops),
+        'stage': stage, 'measured': bool(timed), 'operations': len(ops),
         'successful': sum(op['status'] == 'success' for op in ops),
         'failed': sum(op['status'] in ('failed', 'interrupted') for op in ops),
         'incomplete': sum(op['status'] == 'incomplete' for op in ops),
         'skipped': sum(e['event'] == 'skipped' and e['stage'] == stage for e in events),
-        'aggregate_ms': total(op['elapsed_ms'] for op in ops), 'active_wall_ms': active_wall(ops),
-        'interval_ms': milliseconds(max(op['end'] for op in ended) - min(op['begin'] for op in ended)) if ended else None}
+        'active_ms': length(spans) if timed else None, 'aggregate_ms': total(op['elapsed_ms'] for op in ops),
+        'span_ms': milliseconds(spans[-1][1] - spans[0][0]) if timed else None, 'reliability': notes}
+
+
+def coverage(operations, begin, end):
+    """Measure how much of the run has operations, and how long different stages overlap."""
+    stages = {}
+    for op in operations:
+        if op['end'] and op['begin'] < end and op['end'] > begin:
+            stages.setdefault(op['stage'], []).append((max(op['begin'], begin), min(op['end'], end)))
+    stages = {stage: union(spans) for stage, spans in stages.items()}
+    measured = length(union(tuple(span) for spans in stages.values() for span in spans))
+    changes = sorted((time_, step, stage) for stage, spans in stages.items() for span in spans
+                     for time_, step in zip(span, (1, -1)))
+    active, previous, overlap, pairs = set(), begin, timedelta(), {}
+    for time_, step, stage in changes:
+        if len(active) > 1:
+            overlap += time_ - previous
+            for pair in itertools.combinations(sorted(active, key=STAGES.index), 2):
+                pairs[pair] = pairs.get(pair, timedelta()) + time_ - previous
+        previous = time_
+        (active.add if step > 0 else active.discard)(stage)
+    return {'measured_ms': measured, 'unmeasured_ms': milliseconds(end - begin) - measured,
+            'stage_overlap_ms': milliseconds(overlap)}, [
+        {'stages': list(pair), 'overlap_ms': milliseconds(t)} for pair, t in sorted(pairs.items(), key=lambda p: -p[1]) if t > TOLERANCE]
+
+
+def boundary_problems(operations, run_op):
+    """Find operations that contradict the documented workflow. They are reported, never changed."""
+    problems = []
+    timed = sorted((op for op in operations if op['end']), key=lambda op: op['begin'])
+    begins = [op['begin'] for op in timed]
+
+    def overlap(a, b):
+        return a['stage'] != b['stage'] and min(a['end'], b['end']) - max(a['begin'], b['begin']) > TOLERANCE
+
+    merges = [op for op in timed if op['stage'] == 'merge']
+    for op in timed:
+        found = [m for m in merges if overlap(op, m)]
+        if op['log_path'] is None:  # A manual operation that contains another stage was probably ended too late.
+            inside = timed[bisect.bisect_left(begins, op['begin']):bisect.bisect_right(begins, op['end'])]
+            found += [o for o in inside if o['stage'] != 'merge' and overlap(op, o) and o['end'] <= op['end'] + TOLERANCE]
+        if found:
+            parts = [f'{stage} ({length(union((max(o["begin"], op["begin"]), min(o["end"], op["end"])) for o in found if o["stage"] == stage)) / 1000:.1f} s)'
+                     for stage in STAGES if any(o['stage'] == stage for o in found)]
+            problems.append(problem('suspicious_overlap', f'was open during {", ".join(parts)}, so its duration includes them', op))
+    published = [m['end'] for m in merges if m['status'] == 'success']
+    for op in operations:
+        if op['stage'] == 'final_validation' and published and op['begin'] < published[0] - TOLERANCE:
+            problems.append(problem('validation_before_output', 'started before a final video was merged', op))
+        if not run_op:
+            continue
+        if op['begin'] < run_op['begin'] - TOLERANCE or run_op['end'] and (op['end'] or op['begin']) > run_op['end'] + TOLERANCE:
+            problems.append(problem('outside_run', 'is not inside the recorded run', op))
+    if run_op and run_op['status'] == 'success':
+        problems += [problem('completed_without_result', f'the run is recorded as completed, but {text}', run_op)
+                     for text in completion_problems(operations)]
+    return problems
 
 
 def scene_summary(operations, events, scene):
@@ -559,6 +708,8 @@ def cache_summary(operations, events, stage):
         'renders': len(renders), 'failed_renders': sum(op['status'] in ('failed', 'interrupted') for op in renders),
         'invalid_entries': sum(n for r, n in reasons.items() if r in (
             'artifact_missing', 'artifact_invalid', 'unsupported_manifest_version', 'manifest_unreadable')),
+        'effective_resolution': decisions[-1]['metadata'].get('effective_resolution'),
+        'effective_fps': decisions[-1]['metadata'].get('effective_fps'),
         'miss_reasons': reasons, 'validation_ms': total(e['metadata'].get('cache_validation_ms') for e in decisions),
         'render_ms': total(op['elapsed_ms'] for op in renders),
         'estimated_avoided_render_ms': total(h.get('render_ms') for h in hits)}
@@ -577,24 +728,30 @@ def merge_summary(operations, steps):
         'resolution', 'frame_rate', 'video_codec', 'has_audio')})
     result['steps'] = [{'step': s['metadata']['step'], **{k: s[k] for k in (
         'attempt', 'status', 'elapsed_ms', 'exit_code', 'error_type', 'log_path')}}
-        for s in steps if s['metadata']['parent_operation_id'] == op['operation_id']]
+        for s in steps if s['metadata'].get('step') and s['metadata']['parent_operation_id'] == op['operation_id']]
     return result
 
 
 def summarize(run):
-    events, malformed = run.events()
-    by_id = collect_operations(events)
+    events, invalid = run.events()
+    by_id, problems = collect_operations(events)
+    operations = top_level(by_id)
     run_op = by_id.pop(RUN_OPERATION, None)
     recorded = list(by_id.values())
-    # A nested step runs inside its parent, so only the parent counts in stage and wall times.
-    operations = [op for op in recorded if not op['metadata'].get('parent_operation_id')]
-    steps = [op for op in recorded if op['metadata'].get('parent_operation_id')]
+    steps = [op for op in recorded if op['metadata'].get('parent_operation_id') in by_id]
+    problems = [problem('invalid_record', text) for text in invalid] + problems + boundary_problems(operations, run_op)
+    if not run_op:
+        problems.append(problem('missing_run_start', 'the start of the run is not recorded'))
     scenes = [scene_summary(operations, events, s) for s in sorted({e['scene_id'] for e in events if e['scene_id']})]
-    stages = [stage_summary(operations, events, s) for s in STAGES if s != 'run']
+    stages = [stage_summary(operations, events, problems, s) for s in STAGES if s != 'run']
     outputs = [op['metadata'] for op in operations if op['stage'] == 'merge' and op['status'] == 'success']
     output = outputs[-1] if outputs else {}
     ended = run_op and run_op['end']
-    active = active_wall(operations)
+    begin = run_op['begin'] if run_op else min((parse_time(e['timestamp']) for e in events), default=None)
+    end = run_op['end'] if ended else max([parse_time(e['timestamp']) for e in events] + [op['end'] for op in recorded if op['end']],
+                                          default=None)
+    covered, overlaps = coverage(operations, begin, end) if events else (
+        dict.fromkeys(('measured_ms', 'unmeasured_ms', 'stage_overlap_ms')), [])
     status = run_op['status'] if run_op else 'incomplete'
 
     def brief(op):
@@ -607,29 +764,31 @@ def summarize(run):
         return sorted(ranked, key=lambda s: -s['elapsed_ms'])[:5]
 
     return {
-        'schema_version': SCHEMA_VERSION,
+        'schema_version': SUMMARY_VERSION,
         'run': {
             'run_id': run.id, 'status': 'completed' if status == 'success' else status,
             'started_at': format_time(run_op['begin']) if run_op else None,
             'finished_at': format_time(run_op['end']) if ended else None,
             'total_wall_ms': run_op['elapsed_ms'] if run_op else None,
-            'active_wall_ms': active,
+            'observed_ms': milliseconds(end - begin) if events else None, **covered,
+            'incomplete_operations': sum(op['status'] == 'incomplete' for op in recorded),
             'last_event_at': events[-1]['timestamp'] if events else None,
             'scenes_observed': len(scenes), 'output_path': output.get('output_path'),
             'output_bytes': output.get('output_bytes'), 'output_duration_s': output.get('duration_s'),
-            'malformed_lines': malformed, 'environment': run_op['metadata'] if run_op else {}},
-        'stages': stages, 'scenes': scenes, 'merge': merge_summary(operations, steps),
+            'invalid_records': len(invalid), 'environment': run_op['metadata'] if run_op else {}},
+        'stages': stages, 'stage_overlaps': overlaps, 'scenes': scenes, 'merge': merge_summary(operations, steps),
         'render_cache': {stage: cache_summary(operations, events, stage) for stage in RENDER_STAGES},
         'bottlenecks': {
             'slowest_draft_scenes': slowest('render_draft'), 'slowest_final_scenes': slowest('render_final'),
             'most_expensive_stages': sorted(
-                ({k: s[k] for k in ('stage', 'active_wall_ms', 'aggregate_ms')} for s in stages if s['measured']),
-                key=lambda s: -s['active_wall_ms'])[:5],
+                ({k: s[k] for k in ('stage', 'active_ms', 'aggregate_ms')} for s in stages if s['measured']),
+                key=lambda s: -s['active_ms'])[:5],
             'repeated_failures': [s['scene_id'] for s in scenes if s['failed_attempts'] > 1],
             'incomplete_operations': [brief(op) for op in recorded if op['status'] == 'incomplete']},
         'failures': [{**brief(op), 'exit_code': op['exit_code'], 'error_type': op['error_type'],
                       'elapsed_ms': op['elapsed_ms']}
                      for op in recorded if op['status'] in ('failed', 'interrupted')],
+        'diagnostics': problems,
         'warnings': [{'stage': e['stage'], 'scene_id': e['scene_id'], 'message': e['metadata'].get('message')}
                      for e in events if e['event'] == 'warning']}
 
@@ -656,18 +815,28 @@ def to_markdown(summary):
         '# Generation Run Summary', '',
         f"- Run: {run['run_id']}", f"- Status: {run['status']}",
         f"- Started: {shown(run['started_at'])}", f"- Finished: {shown(run['finished_at'])}",
-        f"- Total wall time: {seconds(run['total_wall_ms'])}",
-        f"- Wall time in measured stages: {seconds(run['active_wall_ms'])}",
+        f"- Total wall time: {seconds(run['total_wall_ms'])}" if run['total_wall_ms'] is not None
+        else f"- Total wall time: unknown, the run did not end. Observed until the last event: {seconds(run['observed_ms'])}",
+        f"- Measured: {seconds(run['measured_ms'])}. Unmeasured: {seconds(run['unmeasured_ms'])}, not necessarily idle",
+        f"- Overlap of different stages: {seconds(run['stage_overlap_ms'])}",
         f"- Scenes observed: {run['scenes_observed']}", f"- Output: {shown(run['output_path'])}",
         f"- Output duration: {'Unavailable' if duration is None else f'{duration:.1f} s'}", '']
-    if run['malformed_lines']:
-        lines += [f"Warning: {run['malformed_lines']} malformed event line(s) were ignored.", '']
+    if run['invalid_records']:
+        lines += [f"Warning: {run['invalid_records']} invalid event line(s) were ignored. All values can be partial. See Diagnostics.", '']
     lines += ['## Timing', '',
-              'Wall time counts overlapping operations once. Aggregate work adds all operations. '
-              'Interval is from the first start to the last end, with idle time.', '']
-    lines += table(['Stage', 'Wall time', 'Aggregate work', 'Interval', 'OK', 'Failed', 'Incomplete'],
-                   [[s['stage'], seconds(s['active_wall_ms']), seconds(s['aggregate_ms']), seconds(s['interval_ms']),
-                     str(s['successful']), str(s['failed']), str(s['incomplete'])] for s in summary['stages']])
+              'Active time counts overlapping operations of a stage once. Aggregate work adds all operations. '
+              'Span is from the first start to the last end, with the time between operations.', '']
+    lines += table(['Stage', 'Active time', 'Aggregate work', 'Span', 'OK', 'Failed', 'Incomplete', 'Reliability'],
+                   [[s['stage'], seconds(s['active_ms']), seconds(s['aggregate_ms']), seconds(s['span_ms']),
+                     str(s['successful']), str(s['failed']), str(s['incomplete']),
+                     ', '.join(s['reliability']) or ('ok' if s['measured'] else '-')] for s in summary['stages']])
+    if summary['stage_overlaps']:
+        lines += ['Overlap: ' + ', '.join(f"{' + '.join(o['stages'])} {seconds(o['overlap_ms'])}"
+                                          for o in summary['stage_overlaps']) + '.', '']
+    if summary['diagnostics']:
+        lines += ['## Diagnostics', '']
+        lines += [f"- {d['type']}: {' '.join(filter(None, (d['stage'], d['scene_id'], d['operation_id'])))} {d['message']}".replace(':  ', ': ')
+                  for d in summary['diagnostics']] + ['']
     if summary['scenes']:
         lines += ['## Scenes', '', 'Render times are for the latest successful attempt.', '']
         lines += table(['Scene', 'Draft', 'Final', 'Attempts', 'Failed', 'Reused', 'Repair', 'Manim cache', 'Final status'],
@@ -679,9 +848,9 @@ def to_markdown(summary):
     caches = {stage: c for stage, c in summary['render_cache'].items() if c}
     if caches:
         lines += ['## Clip reuse', '', 'Avoided work is an estimate: the earlier render times of the reused clips.', '']
-        lines += table(['Stage', 'Requested', 'Reused', 'Hit rate', 'Renders', 'Failed', 'Invalid entries', 'Checks',
+        lines += table(['Stage', 'Format', 'Requested', 'Reused', 'Hit rate', 'Renders', 'Failed', 'Invalid entries', 'Checks',
                         'Render work', 'Avoided work (estimate)'],
-                       [[stage, str(c['requested']), str(c['reused']), f"{c['hit_rate']:.0%}", str(c['renders']),
+                       [[stage, f"{c['effective_resolution']} at {c['effective_fps']} fps" if c['effective_fps'] else 'Unavailable', str(c['requested']), str(c['reused']), f"{c['hit_rate']:.0%}", str(c['renders']),
                          str(c['failed_renders']), str(c['invalid_entries']), seconds(c['validation_ms']),
                          seconds(c['render_ms']), seconds(c['estimated_avoided_render_ms'])] for stage, c in caches.items()])
         lines += [f"- {stage} renders because of {reason}: {n}" for stage, c in caches.items()
@@ -695,7 +864,7 @@ def to_markdown(summary):
                   f"- Time: {seconds(merge['elapsed_ms'])} (check {seconds(merge['compatibility_ms'])}, "
                   f"FFmpeg {seconds(merge['ffmpeg_ms'])}, validation {seconds(merge['validation_ms'])})",
                   f"- Input: {shown(merge['input_count'])} clips, {size(merge['input_bytes'])}",
-                  f"- Output: {size(merge['output_bytes'])}"]
+                  f"- Output: {size(merge['output_bytes'])}, {shown(merge['resolution'])} at {shown(merge['frame_rate'])} fps"]
         if merge['fallback_reason']:
             lines.append(f"- Fallback reason: {merge['fallback_reason']}")
         lines += [f"- Step {s['step']} attempt {s['attempt']}: {s['error_type'] or s['status']}, "
@@ -706,7 +875,7 @@ def to_markdown(summary):
             lines += [f"{i}. Scene {s['scene_id']}: {seconds(s['elapsed_ms'])}" for i, s in enumerate(slow[key], 1)] + ['']
     if slow['most_expensive_stages']:
         lines += ['## Most expensive measured stages', '']
-        lines += [f"{i}. {s['stage']}: {seconds(s['active_wall_ms'])}"
+        lines += [f"{i}. {s['stage']}: {seconds(s['active_ms'])}"
                   for i, s in enumerate(slow['most_expensive_stages'], 1)] + ['']
     if slow['repeated_failures']:
         lines += ['## Scenes with repeated failures', '', ', '.join(slow['repeated_failures']), '']

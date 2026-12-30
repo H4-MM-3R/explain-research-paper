@@ -31,6 +31,8 @@ python <skill>/scripts/render.py --job-dir <job> --run-dir <run> --profile final
 | `--manim-cache` | Use Manim's own animation cache. Default: off. See "Manim's own cache". |
 | `--no-sandbox` | Do not start bubblewrap. Use this only if the whole command already runs in a sandbox. |
 
+Do not pipe this command through `tail` or another filter, because the shell then hides its exit status. The complete output of Manim is in the attempt logs.
+
 Exit status: 0 if all requested scenes have valid clips, 1 if a scene failed, 2 if the request is not valid or the merge is refused. An interruption gives 128 + signal number.
 
 By default each scene runs in bubblewrap (`bwrap`): no network, no home directory, no environment variables, a read-only job directory, and write access only to its own media directory. If `bwrap` is missing, the command stops. Fonts must be in the system font directories.
