@@ -26,7 +26,7 @@ python <skill>/scripts/render.py --job-dir <job> --run-dir <run> --profile final
 | `--fps N` | Frame rate, for example `60` or `29.97` |
 | `--resolution WxH` | Size, for example `1280x720` |
 | `--quality l\|m\|h\|p\|k` | Manim preset. See "Profiles". |
-| `--jobs N` | Scenes at the same time. Default: the number of logical CPUs. |
+| `--jobs auto\|N` | Scenes at the same time. Default: `auto`, from the CPUs and the free memory. See `performance.md`. |
 | `--timeout S` | Seconds for each scene. Default: 1800. |
 | `--manim-cache` | Use Manim's own animation cache. Default: off. See "Manim's own cache". |
 | `--preflight-only` | Check the code of the scenes and do not render. See `preflight.md`. |
@@ -106,7 +106,7 @@ An entry is written immediately after its clip passes validation, so an interrup
 
 ## What makes a clip invalid
 
-The fingerprint contains the scene file, its local dependencies, size, frame rate, renderer, `manim.cfg` files, and the versions of Python, Manim, Manim's requirements and imported packages. It does not contain times, run IDs or output paths.
+The fingerprint contains the scene file, its local dependencies, size, frame rate, renderer, number of encoder threads, `manim.cfg` files, and the versions of Python, Manim, Manim's requirements and imported packages. It does not contain times, run IDs, output paths, `--jobs` or the order of renders.
 
 Before reuse, the clip must exist, be readable, have the expected size and frame rate, and have the recorded SHA-256.
 
@@ -135,7 +135,7 @@ Even with `--manim-cache`, the cache is off for scenes that use random numbers o
 
 ## Parallel use and limits
 
-- Each scene and profile has a lock during its render. A second command waits for that scene and then reuses its clip. The manifest is locked only for each short update.
+- Each scene and profile has a lock during its render. A second command renders its other scenes first, then reuses the clip of the locked scene. Each command has its own worker limit, so two commands at the same time can overload the computer. Use one command for all scenes. The manifest is locked only for each short update.
 - Locks need a local filesystem. The script needs Linux for bubblewrap. With `--no-sandbox` it needs a POSIX system.
 - If a render is killed with SIGKILL and `--no-sandbox` is used, Manim can continue to run without its lock.
 - `--merge` checks all scenes again. It refuses missing, old and damaged clips.

@@ -12,6 +12,7 @@ import platform
 import re
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import preflight
+import resources
 import runlog
 import video
 
@@ -31,6 +33,9 @@ SCRIPTS = Path(__file__).resolve().parent
 QUALITIES = {'l': (854, 480, 15), 'm': (1280, 720, 30), 'h': (1920, 1080, 60), 'p': (2560, 1440, 60),
              'k': (3840, 2160, 60)}
 PROFILES = {'draft': (854, 480, 15), 'final': (1920, 1080, 30)}
+# x264 starts more threads than CPUs in each render by default. Two are as fast for one render, and leave CPU time for the others.
+# The number changes the encoded pixels a little, so it is a fixed value and part of the fingerprint.
+ENCODER_THREADS = 2
 SCENE_CLASS = r'Scene([0-9][A-Za-z0-9_]*)'
 # Generated files are never inputs of a scene.
 GENERATED = {'clips', 'media', 'logs', 'frames', '__pycache__', MANIFEST}
@@ -58,14 +63,20 @@ def resolution(text):
     return width, height
 
 
+def worker_count(text):
+    """Parse --jobs. None means automatic."""
+    return None if text == 'auto' else runlog.positive(int)(text)
+
+
 def render_settings(profile, quality=None, size=None, fps=None):
     """Resolve the effective settings: explicit size and frame rate, then the quality preset, then the profile."""
     width, height, rate = QUALITIES[quality] if quality else PROFILES[profile]
     width, height = size or (width, height)
     rate = fps or rate
     rate = int(rate) if rate == int(rate) else rate  # 30 and 30.0 must give the same fingerprint.
-    return {'profile': profile, 'width': width, 'height': height, 'fps': rate, 'renderer': 'cairo',
-            'arguments': ['--renderer', 'cairo', '--resolution', f'{width},{height}', '--fps', str(rate)]}
+    return {'profile': profile, 'width': width, 'height': height, 'fps': rate, 'renderer': 'cairo', 'encoder_threads': ENCODER_THREADS,
+            'arguments': ['--renderer', 'cairo', '--resolution', f'{width},{height}', '--fps', str(rate),
+                          '--encoder-option', f'threads={ENCODER_THREADS}']}
 
 
 # --- Scenes and their inputs --------------------------------------------------
@@ -222,7 +233,7 @@ def collect_inputs(job, scene, path, class_name, settings, declared, sandboxed):
     inputs = {
         'schema_version': SCHEMA_VERSION, 'class_name': class_name, 'source': label(path),
         'files': {label(p): sha256(p) for p in sorted(files)},
-        'render': {k: settings[k] for k in ('width', 'height', 'fps', 'renderer')},
+        'render': {k: settings[k] for k in ('width', 'height', 'fps', 'renderer', 'encoder_threads')},
         'versions': package_versions(set().union(*(s['packages'] for s in sources.values()))),
         'uncertain': uncertain}
     return inputs, any(s['stateful'] for s in sources.values())
@@ -361,6 +372,9 @@ def manim_command(job, media, path, class_name, settings, cached, sandboxed):
     return [*box, '--ro-bind', str(job), str(job), '--bind', str(media), str(media), '--chdir', str(job), *command]
 
 
+BUSY = 'busy'
+
+
 class Coordinator:
     def __init__(self, args):
         self.args, self.job = args, Path(args.job_dir).resolve()
@@ -385,13 +399,16 @@ class Coordinator:
         return [a for k, v in self.log_settings.items() if v is not None for a in ('--meta', f'{k}={v}')]
 
     def decide(self, scene):
-        """Record a cache decision. Return None for a reused clip, otherwise the work to do with its lock held."""
-        # The lock covers one scene and profile. A second process waits here and then finds the finished clip.
+        """Record a cache decision. Return None for a reused clip, BUSY if another process renders the scene, otherwise the
+        work to do with its lock held."""
+        # The lock covers one scene and profile. After it is free, a second process finds the finished clip.
         media = self.job / 'media' / self.profile / scene
         media.mkdir(parents=True, exist_ok=True)
         lock = open(media.with_name(f'{scene}.lock'), 'a+b')
         try:
-            runlog.lock(lock)
+            if not runlog.try_lock(lock):
+                lock.close()
+                return BUSY
             began = time.monotonic()
             inputs, stateful = self.inputs(scene)
             entry, reason, details = lookup(self.job, self.manifest, scene, self.profile, inputs)
@@ -464,6 +481,7 @@ class Coordinator:
         failed = len(requested) - len(passed)
         print(f'preflight: {len(requested)} checked, {len(passed)} passed, {failed} failed')
         if self.args.runtime_check and passed:
+            self.stage = 'preflight'
             broken = self.run_all([{'scene': s} for s in passed], self.start_runtime_check, self.finish_runtime_check)
             print(f'runtime check: {len(passed)} checked, {len(broken)} failed')
             failed += len(broken)
@@ -510,7 +528,8 @@ class Coordinator:
              '--scene', scene, '--profile', self.profile, '--operation-id', work['operation'], '--source', str(path),
              '--output', str(work['output']), '--timeout', str(self.args.timeout), '--meta', f'fingerprint={identity}',
              '--meta', f'cache_config={"enabled" if cached else "disabled"}', '--meta', f'cache_config_reason={cache_reason}',
-             '--meta', 'renderer=cairo', *self.meta_arguments(), '--', *command],
+             '--meta', 'renderer=cairo', *(a for k, v in work['schedule'].items() for a in ('--meta', f'{k}={json.dumps(v)}')),
+             *self.meta_arguments(), '--', *command],
             cwd=self.job, stdin=subprocess.DEVNULL, **({'pass_fds': [work['lock'].fileno()]} if os.name == 'posix' else {}))
 
     def finish(self, work):
@@ -521,7 +540,8 @@ class Coordinator:
         now = runlog.format_time(datetime.now(timezone.utc))
         error = None if code == 0 else f'exit code {code}'
         if not error:
-            metadata, began = {'output_validation': 'passed'}, time.monotonic()
+            usage = work['usage'].result()
+            metadata, began = {'output_validation': 'passed', **usage}, time.monotonic()
             log = (self.run.dir / ended['log_path']).read_text(encoding='utf-8', errors='replace')
             played = re.findall(r'Played (\d+) animations', log)
             metadata.update(manim_animations=int(played[-1]) if played else None,
@@ -539,6 +559,7 @@ class Coordinator:
                          'clip_path': clip.relative_to(self.job).as_posix(), 'clip_sha256': digest,
                          'duration_seconds': duration, **inputs['render'], 'source_dependencies': sorted(inputs['files']),
                          'completed_at': now, 'run_id': self.run.id, 'render_ms': ended['elapsed_ms'],
+                         'peak_process_rss_bytes': usage['peak_process_rss_bytes'],
                          'manim_cache': fingerprint(inputs) if work['cached'] else None}
                 self.manifest.update(scene, self.profile, lambda _: entry)
                 print(f'{scene}: rendered {entry["clip_path"]} in {ended["elapsed_ms"] / 1000:.1f} s', flush=True)
@@ -563,42 +584,142 @@ class Coordinator:
             raise RenderError(f'Unknown scene {", ".join(unknown)}. Available: {", ".join(self.scenes)}')
         return requested
 
-    def render(self):
-        requested, work = self.requested(), []
-        # All processes take locks in the same order, so they cannot block each other.
-        for scene in requested:
-            work.append(self.decide(scene))
-        needed = [w for w in work if w]
-        ready = []
-        for w in needed:
-            if self.preflight(w['scene'], w['inputs'], rendering=True):
-                ready.append(w)
+    def prepare(self, scenes):
+        """Decide about scenes. Return the work that is ready to render and the scenes that another process renders."""
+        ready, busy = [], []
+        for scene in scenes:
+            work = self.decide(scene)
+            if work is BUSY:
+                busy.append(scene)
+            elif not work:
+                self.counts['reused'] += 1
+            elif self.preflight(scene, work['inputs'], rendering=True):
+                self.counts['rendered'] += 1
+                ready.append(work)
             else:
-                w['lock'].close()
-        failed, blocked = self.run_all(ready, self.start, self.finish), len(needed) - len(ready)
-        print(f'{self.profile}: {len(requested)} requested, {len(requested) - len(needed)} reused, {len(ready)} rendered, {len(failed)} failed'
+                self.counts['blocked'] += 1
+                work['lock'].close()
+        return ready, busy
+
+    def render(self):
+        requested, self.counts = self.requested(), dict.fromkeys(('reused', 'rendered', 'blocked'), 0)
+        ready, busy = self.prepare(requested)
+        if busy:
+            print(f'Another command renders {", ".join(busy)}. The other scenes continue. Start one command for all scenes.', flush=True)
+        failed, blocked = self.run_all(ready, self.start, self.finish, busy), self.counts['blocked']
+        print(f'{self.profile}: {len(requested)} requested, {self.counts["reused"]} reused, {self.counts["rendered"]} rendered, {len(failed)} failed'
               + (f', {blocked} blocked by preflight' if blocked else ''))
         return 1 if failed or blocked else 0
 
-    def run_all(self, waiting, start, finish):
-        """Run up to --jobs processes at the same time. Return the scenes that failed."""
-        waiting, running, failed = list(waiting), [], []
+    def estimate(self, scenes):
+        """Return {scene: (milliseconds, source)} from earlier renders. The values only decide the order."""
+        entries = self.manifest.read()[0]
+        other = next(p for p in PROFILES if p != self.profile)
+        own, rest = ({s: e[p]['render_ms'] for s, e in entries.items() if e.get(p, {}).get('render_ms')} for p in (self.profile, other))
+        # Bring the times of the other profile to the scale of this one.
+        scale = statistics.median([own[s] / rest[s] for s in own if s in rest] or [1])
+        return {s: (own[s], f'earlier_{self.profile}_render') if s in own else (round(rest[s] * scale), f'earlier_{other}_render')
+                for s in scenes if s in own or s in rest}
+
+    def order(self, waiting):
+        """Put long scenes first, so that short ones fill the end. Scenes without an estimate count as average."""
+        estimates = self.estimate([w['scene'] for w in waiting])
+        average = statistics.median([ms for ms, _ in estimates.values()] or [0])
+        for work in waiting:
+            work['estimate'] = estimates.get(work['scene'], (None, None))
+        waiting.sort(key=lambda w: (-(average if w['estimate'][0] is None else w['estimate'][0]), w['scene']))
+        return 'longest_estimated_first' if estimates else 'scene_id'
+
+    def worker_memory(self):
+        """Return the memory that one render needs: the largest earlier peak for this size, or a rule from measurements."""
+        width, height = self.settings['width'], self.settings['height']
+        peaks = [e[self.profile]['peak_process_rss_bytes'] for e in self.manifest.read()[0].values()
+                 if e.get(self.profile, {}).get('peak_process_rss_bytes')
+                 and (e[self.profile].get('width'), e[self.profile].get('height')) == (width, height)]
+        return max(peaks) if peaks else 250 * resources.MB + 200 * width * height
+
+    def run_all(self, waiting, start, finish, busy=()):
+        """Keep the workers busy: start the next scene when one ends. Return the scenes that failed."""
+        waiting, busy, running, failed = list(waiting), list(busy), [], []
+        if not waiting and not busy:
+            return failed
+        policy, need = self.order(waiting), self.worker_memory()
+        capacity, memory = resources.cpu_capacity(), resources.memory()
+        limit, reason = resources.worker_limit(self.args.jobs, len(waiting) + len(busy), capacity, memory, need)
+        reserve = resources.reserve(memory['total_bytes'])
+        self.run.append(stage=self.stage, event='metric', metadata={
+            'scheduling': 'start', 'requested_workers': self.args.jobs or 'auto', 'worker_limit': limit, 'worker_limit_reason': reason,
+            'cpu_capacity': capacity, 'total_memory_bytes': memory['total_bytes'], 'available_memory_bytes': memory['available_bytes'],
+            'memory_per_worker_bytes': need, 'memory_reserve_bytes': reserve, 'pending_scenes': [w['scene'] for w in waiting] + busy,
+            'scheduling_policy': policy})
+        print(f'{len(waiting) + len(busy)} to render, {limit} at the same time ({reason})', flush=True)
+        began = last = sampled = time.monotonic()
+        busy_ms = slot_ms = memory_wait = lock_wait = 0.0
+        paused, retry, peak, lowest, samples = False, began + 1, 0, memory['available_bytes'], 0
+        cpu_first = cpu_last = resources.cpu_times()
         try:
-            while waiting or running:
-                while waiting and len(running) < self.args.jobs:
-                    running.append(waiting.pop(0))
-                    start(running[-1])
-                for work in [w for w in running if w['process'].poll() is not None]:
-                    if not finish(work):
-                        failed.append(work['scene'])
-                    running.remove(work)
-                time.sleep(0.05)
+            with open(self.run.dir / 'resources.jsonl', 'a', encoding='utf-8') as log:
+                while waiting or running or busy:
+                    now = time.monotonic()
+                    # Count the time since the last pass with the state of that pass.
+                    busy_ms, slot_ms = busy_ms + (now - last) * len(running) * 1000, slot_ms + (now - last) * limit * 1000
+                    memory_wait += (now - last) * 1000 if paused else 0
+                    lock_wait += (now - last) * 1000 if busy and not waiting and len(running) < limit else 0
+                    last = now
+                    if busy and now >= retry:
+                        more, busy = self.prepare(busy)
+                        if more:
+                            waiting += more
+                            self.order(waiting)
+                        retry = time.monotonic() + 1
+                    while waiting and len(running) < limit:
+                        available = resources.memory()['available_bytes']
+                        growing = sum(now - w['started'] < resources.SETTLE_SECONDS for w in running)
+                        # One render always runs, so a lack of memory cannot stop the work completely.
+                        allowed = not running or resources.admits(available, need, reserve, growing, paused)
+                        if allowed == paused:
+                            paused = not allowed
+                            self.run.append(stage=self.stage, event='metric', metadata={
+                                'scheduling': 'paused' if paused else 'resumed', 'reason': 'memory', 'available_memory_bytes': available,
+                                'running': len(running), 'queued': len(waiting)})
+                            print(f'{"Waiting for" if paused else "Enough"} memory, {len(running)} running, {len(waiting)} queued', flush=True)
+                        if not allowed:
+                            break
+                        work = waiting.pop(0)
+                        work.update(started=now, schedule={
+                            'queue_wait_ms': round((now - began) * 1000), 'active_workers_at_start': len(running),
+                            'estimate_ms': work['estimate'][0], 'estimate_source': work['estimate'][1]})
+                        running.append(work)
+                        start(work)
+                        work['usage'] = resources.ProcessTree(work['process'].pid)
+                        peak = max(peak, len(running))
+                    if now - sampled >= resources.SAMPLE_SECONDS:
+                        cpu, available = resources.cpu_times(), resources.memory()['available_bytes']
+                        for work in running:
+                            work['usage'].sample()
+                        lowest = min((v for v in (lowest, available) if v is not None), default=None)
+                        log.write(json.dumps({
+                            'timestamp': runlog.format_time(datetime.now(timezone.utc)), 'stage': self.stage, 'running': len(running),
+                            'queued': len(waiting), 'paused': paused, 'system_cpu_percent': resources.cpu_percent(cpu_last, cpu),
+                            'available_memory_bytes': available}) + '\n')
+                        log.flush()
+                        cpu_last, sampled, samples = cpu, now, samples + 1
+                    for work in [w for w in running if w['process'].poll() is not None]:
+                        if not finish(work):
+                            failed.append(work['scene'])
+                        running.remove(work)
+                    if running or busy:
+                        time.sleep(0.05)
         finally:
             started = [w['process'] for w in running if 'process' in w]
             for process in started:  # Only after an interruption. The wrapper logs it and stops Manim.
                 process.terminate()
             for process in started:
                 process.wait()
+            self.run.append(stage=self.stage, event='metric', metadata={
+                'scheduling': 'end', 'worker_limit': limit, 'peak_workers': peak, 'worker_busy_ms': round(busy_ms),
+                'worker_slot_ms': round(slot_ms), 'memory_wait_ms': round(memory_wait), 'lock_wait_ms': round(lock_wait), 'samples': samples,
+                'system_cpu_percent': resources.cpu_percent(cpu_first, resources.cpu_times()), 'min_available_memory_bytes': lowest})
         return failed
 
     def merge(self, output):
@@ -631,7 +752,7 @@ def main(argv=None):
     parser.add_argument('--quality', choices=QUALITIES, help='Manim preset, instead of the profile default')
     parser.add_argument('--resolution', type=resolution, metavar='WIDTHxHEIGHT', help='default: 854x480 for draft, 1920x1080 for final')
     parser.add_argument('--fps', type=runlog.positive(float), help='frame rate; default: 15 for draft, 30 for final')
-    parser.add_argument('--jobs', type=runlog.positive(int), default=os.cpu_count() or 1, help='scenes at the same time')
+    parser.add_argument('--jobs', type=worker_count, metavar='auto|N', help='scenes at the same time; default: auto, from CPU and memory')
     parser.add_argument('--timeout', type=runlog.positive(float), default=1800, help='seconds for each scene')
     parser.add_argument('--manim-cache', action='store_true', help="use Manim's animation cache for repeated renders of the same inputs")
     parser.add_argument('--preflight-only', action='store_true', help='check the scene code and do not render')

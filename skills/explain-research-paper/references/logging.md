@@ -97,6 +97,7 @@ A command can also return 124 to 127 itself. In that case its event has an `exit
 logs/<run-id>/
 ├── events.jsonl                      all events, append-only
 ├── summary.json, summary.md          written by summary
+├── resources.jsonl                   CPU and memory during renders, one line for each second
 ├── <stage>/attempt-001.log           commands without a scene
 ├── <stage>/<scene>/attempt-001.log   commands for one scene
 ├── merge/<step>/attempt-001.log      steps inside a merge: stream_copy, reencode, validation
@@ -150,9 +151,20 @@ A changed scene also has a `preflight` operation before its render:
 
 The time of a check is never part of a render. "Manim renders prevented" is a count. The time that a prevented render would have taken is not known.
 
+`render.py` also records how it used its workers:
+
+- A `metric` event with `scheduling` `start` has `requested_workers`, `worker_limit`, `worker_limit_reason`, `cpu_capacity`, `available_memory_bytes`, `memory_per_worker_bytes`, `scheduling_policy` and `pending_scenes`.
+- `paused` and `resumed` events show when renders waited for memory.
+- The `end` event has `worker_busy_ms`, `worker_slot_ms`, `memory_wait_ms`, `lock_wait_ms`, `system_cpu_percent` and `min_available_memory_bytes`. It is also written after an interruption.
+- The start event of a render has `queue_wait_ms`, `active_workers_at_start`, `estimate_ms` and `estimate_source`. An estimate only decides the order.
+- The `metric` event after a successful render has `cpu_time_ms` (all observed processes of the render) and `peak_process_rss_bytes` (the largest single process). They come from samples, once each second. A shorter process is not seen. If no sample exists, the values are null.
+- `resources.jsonl` in the run directory has one sample for each second of rendering.
+
+`performance.md` explains these values.
+
 `cache_validation_ms` is the time to calculate the fingerprint and check the clip. "Avoided work" in the summary is an estimate from earlier render times, not a measured saving.
 
-`cache_config` is the setting of Manim's own cache: `enabled` or `disabled`. `cache_config_reason` is `default` (off), `requested` (`--manim-cache`) or `stateful_scene` (requested, but off because of random numbers or `dt` updaters). `manim_cached_animations` counts the reuse messages in Manim's log. CPU use, memory use and token counts are not recorded.
+`cache_config` is the setting of Manim's own cache: `enabled` or `disabled`. `cache_config_reason` is `default` (off), `requested` (`--manim-cache`) or `stateful_scene` (requested, but off because of random numbers or `dt` updaters). `manim_cached_animations` counts the reuse messages in Manim's log. Token counts are not recorded.
 
 ## Merge
 

@@ -447,6 +447,16 @@ class TimingTest(unittest.TestCase):
         self.assertEqual(summary['stages']['visual_qa']['reliability'], ['includes other stages'])
         self.assertIn('suspicious_overlap: visual_qa', (self.run_log.dir / 'summary.md').read_text())
 
+    def test_render_performance(self):
+        self.operation('run', 0, 50, operation='run')
+        for begin, end, scene in ((0, 10, '01'), (0, 20, '02'), (10, 20, '03'), (40, 45, '04')):
+            self.operation('render_final', begin, end, scene, metadata={'queue_wait_ms': begin * 1000})
+        self.event(46, 'render_final', 'metric', None, metadata={'scheduling': 'end', 'worker_busy_ms': 45000, 'worker_slot_ms': 50000})
+        performance = self.summary()['render_performance']['render_final']
+        self.assertEqual([performance[k] for k in ('peak_concurrency', 'effective_parallelism', 'worker_occupancy', 'max_queue_wait_ms')],
+                         [2, 45 / 25, 0.9, 40000])
+        self.assertEqual((performance['worker_limit'], performance['peak_process_rss_bytes'], performance['memory_wait_ms']), (None, None, None))
+
     def test_steps_are_not_counted_twice(self):
         self.operation('run', 0, 20, operation='run')
         parent = self.operation('merge', 0, 10)

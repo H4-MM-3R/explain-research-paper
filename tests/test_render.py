@@ -18,6 +18,7 @@ SCRIPTS = Path(__file__).resolve().parent.parent / 'skills' / 'explain-research-
 sys.path.insert(0, str(SCRIPTS))
 import preflight  # noqa: E402
 import render  # noqa: E402
+import resources  # noqa: E402
 import runlog  # noqa: E402
 import video  # noqa: E402
 
@@ -27,6 +28,8 @@ import json, pathlib, sys
 output, width, height, fps, source = sys.argv[1:]
 output, text = pathlib.Path(output), pathlib.Path(source).read_text()
 output.parent.mkdir(parents=True, exist_ok=True)
+if "SLEEP" in text:
+    import re, time; time.sleep(float(re.search("SLEEP ([0-9.]+)", text)[1]))
 if "SLOW" in text:
     import time; print("started", flush=True); time.sleep(60)
 if "BROKEN" in text:
@@ -63,6 +66,7 @@ class RenderTestCase(unittest.TestCase):
         self.versions = {'manim': '1.0', 'python': '3.12'}
         for target, name, value in ((video, 'probe', fake_probe), (render, 'manim_command', fake_command),
                                     (render, 'package_versions', lambda packages: dict(self.versions)),
+                                    (resources, 'memory', lambda: {'total_bytes': 64 << 30, 'available_bytes': 60 << 30}),
                                     (runlog, 'environment', dict)):
             patch = mock.patch.object(target, name, value)
             patch.start()
@@ -317,7 +321,7 @@ class ReuseTest(RenderTestCase):
         for cached in (True, False):
             command = render.manim_command(self.job, self.job / 'media/draft/01', path, 'Scene01', settings, cached, True)
             self.assertEqual('--disable_caching' in command, not cached)
-        self.assertIn('--renderer cairo --resolution 1920,1080 --fps 30', ' '.join(command))
+        self.assertIn('--renderer cairo --resolution 1920,1080 --fps 30 --encoder-option threads=2', ' '.join(command))
         self.assertEqual(command[:2], ['bwrap', '--unshare-all'])
         writable = [command[i + 1] for i, a in enumerate(command) if a == '--bind']
         self.assertEqual(writable, [str(self.job / 'media/draft/01')])
@@ -405,6 +409,9 @@ class ReliabilityTest(RenderTestCase):
         self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 143)
         self.assertEqual([(e['scene_id'], e['error_type']) for e in self.run_log.events()[0] if e['event'] == 'error'],
                          [('02', 'interrupted')])
+        for line in (self.run_log.dir / 'resources.jsonl').read_text().splitlines():
+            json.loads(line)
+        self.assertEqual([e['metadata']['scheduling'] for e in self.run_log.events()[0] if 'scheduling' in e['metadata']], ['start', 'end'])
         self.scene('02')
         self.assertEqual(self.rendered(), ['02'])
 
@@ -412,7 +419,7 @@ class ReliabilityTest(RenderTestCase):
     def test_second_process_waits_for_the_same_scene(self):
         self.scenes(1)
         coordinator = render.Coordinator(mock.Mock(job_dir=self.job, run_dir=self.run_log.dir, profile='draft', quality=None,
-                                                   resolution=None, fps=None, no_sandbox=True, force=False))
+                                                   resolution=None, fps=None, jobs=None, no_sandbox=True, force=False))
         with contextlib.redirect_stdout(io.StringIO()):
             work = coordinator.decide('01')
         code = (f'import sys; sys.path.insert(0, {str(SCRIPTS)!r}); import runlog\n'
@@ -465,6 +472,157 @@ class MergeGateTest(RenderTestCase):
         self.assertEqual(self.merge(), (0, clips))
 
 
+class ScheduleTest(RenderTestCase):
+    def timeline(self, stage='render_draft'):
+        """Return {scene: (start, end)} from the log, and the order of the starts."""
+        operations = [op for op in runlog.collect_operations(self.run_log.events()[0])[0].values() if op['stage'] == stage]
+        return {op['scene_id']: (op['begin'], op['end']) for op in operations}, [op['scene_id'] for op in sorted(operations, key=lambda o: o['begin'])]
+
+    def scheduling(self, kind):
+        return [e['metadata'] for e in self.run_log.events()[0] if e['metadata'].get('scheduling') == kind]
+
+    def performance(self):
+        return runlog.summarize(self.run_log)['render_performance']['render_draft']
+
+    def test_a_slow_scene_does_not_hold_back_the_others(self):
+        durations = [5, 0.6, 0.9, 1.2, 0.6, 0.9, 1.2, 0.6]
+        for i, seconds in enumerate(durations, 1):
+            self.scene(f'{i:02}', f'SLEEP {seconds}')
+        order, original = [], render.Coordinator.start
+
+        def start(coordinator, work):  # Log entries of two starts at almost the same time can have the other order.
+            order.append(work['scene'])
+            original(coordinator, work)
+        with mock.patch.object(render.Coordinator, 'start', start):
+            self.assertEqual(self.render('--jobs', '4')[0], 0)
+        times, _ = self.timeline()
+        self.assertEqual(order[:4], ['01', '02', '03', '04'])
+        ends = sorted(times[s][1] for s in order[:4])
+        self.assertEqual(order[4], '05')
+        self.assertGreaterEqual(times['05'][0], ends[0], 'after the first free worker')
+        self.assertLess(times['05'][0], ends[-1], 'no wait for the complete first group')
+        performance = self.performance()
+        self.assertEqual((performance['peak_concurrency'], performance['renders'], performance['worker_limit']), (4, 8, 4))
+        length = {s: (end - begin).total_seconds() for s, (begin, end) in times.items()}
+        batches = max(length[s] for s in order[:4]) + max(length[s] for s in order[4:])
+        self.assertGreater(performance['worker_occupancy'], sum(length.values()) / (4 * batches))
+        self.assertEqual(self.cache()['renders'], 8)
+        with mock.patch.object(runlog, 'main', return_value=0):  # Completion order does not change the video.
+            self.assertEqual(list(render.discover(self.job, {})), [f'{i:02}' for i in range(1, 9)])
+
+    def test_long_scenes_start_first(self):
+        for scene, seconds in (('01', 0), ('02', 0.8), ('03', 0.4), ('04', 0)):
+            self.scene(scene, f'SLEEP {seconds}')
+        self.rendered('--jobs', '1')
+        self.assertEqual(self.timeline()[1], ['01', '02', '03', '04'], 'without estimates')
+        self.assertEqual(self.scheduling('start')[0]['scheduling_policy'], 'scene_id')
+        self.scene('05')  # Unknown, so it counts as average.
+        for scene in ('02', '03'):
+            self.scene(scene, 'SLEEP 0 changed')
+        self.rendered('--jobs', '1')
+        self.assertEqual(self.timeline()[1][0], '02')
+        self.assertEqual(self.scheduling('start')[0]['scheduling_policy'], 'longest_estimated_first')
+        start = next(e for e in self.run_log.events()[0] if e['event'] == 'start' and e['scene_id'] == '02' and e['stage'] == 'render_draft')
+        self.assertEqual((start['metadata']['estimate_source'], start['metadata']['queue_wait_ms'] < 100), ('earlier_draft_render', True))
+        self.rendered('--jobs', '1', '--scene', '01', '--scene', '05', profile='final')
+        self.assertEqual({e['metadata']['estimate_source'] for e in self.run_log.events()[0] if e['event'] == 'start' and e['stage'] == 'render_final'},
+                         {'earlier_draft_render'})
+
+    def test_estimates_of_two_profiles_have_one_scale(self):
+        self.scenes(3)
+        self.write(render.MANIFEST, json.dumps({'schema_version': 1, 'scenes': {
+            '01': {'draft': {'render_ms': 10}, 'final': {'render_ms': 100}}, '02': {'draft': {'render_ms': 20}}}}))
+        coordinator = render.Coordinator(mock.Mock(job_dir=self.job, run_dir=self.run_log.dir, profile='final', quality=None, resolution=None,
+                                                   fps=None))
+        self.assertEqual(coordinator.estimate(['01', '02', '03']), {'01': (100, 'earlier_final_render'), '02': (200, 'earlier_draft_render')})
+
+    def test_only_renders_use_workers_and_the_count_does_not_change_clips(self):
+        self.scenes(4)
+        self.scene('04', 'BLOCKED')
+        with mock.patch.object(preflight, 'check', side_effect=lambda job, scene, *_: [
+                {'severity': 'error', 'code': 'X', 'scene_id': scene, 'file': 'f', 'line': 1, 'column': 1, 'message': 'm', 'object_type': None,
+                 'suggestion': None}] if scene == '04' else []):
+            self.assertEqual(self.render('--jobs', '2', '--scene', '01')[0], 0)
+            self.new_run()
+            self.assertEqual(self.render()[0], 1)
+        self.assertEqual(self.scheduling('start')[0]['pending_scenes'], ['02', '03'])
+        self.scene('04')
+        self.rendered()
+        clips = self.clips()
+        for jobs in ('1', '7', 'auto'):
+            self.assertEqual(self.rendered('--jobs', jobs), [])
+        self.assertEqual((self.clips(), self.scheduling('start')), (clips, []))
+        for jobs in ('0', '-1', 'many'):
+            with self.assertRaises(SystemExit):
+                self.render('--jobs', jobs)
+
+    def test_memory_pressure_pauses_and_resumes(self):
+        self.scenes(5, body='SLEEP 0.5')
+        self.scene('01', 'SLEEP 1.5')
+        state, began = {'low': False}, time.monotonic()
+
+        def memory():
+            state['low'] = 0.3 < time.monotonic() - began and len(self.clips()) < 1  # Low until the first render ends.
+            return {'total_bytes': 8 << 30, 'available_bytes': 100 << 20 if state['low'] else 7 << 30}
+        original = render.Coordinator.start
+
+        def start(coordinator, work):
+            original(coordinator, work)
+            time.sleep(0.4)  # The pressure begins after the first start.
+        with mock.patch.object(resources, 'memory', memory), mock.patch.object(render.Coordinator, 'start', start), \
+                mock.patch.object(resources, 'SETTLE_SECONDS', 0):
+            code, output = self.render('--jobs', '3')
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.started(), ['01', '02', '03', '04', '05'], 'each scene once')
+        self.assertEqual([(m['scheduling'], m['reason']) for m in self.scheduling('paused') + self.scheduling('resumed')],
+                         [('paused', 'memory'), ('resumed', 'memory')])
+        times, order = self.timeline()
+        self.assertGreaterEqual(times[order[1]][0], times[order[0]][1], 'no start under pressure')
+        self.assertGreater(self.performance()['memory_wait_ms'], 500)
+
+    def test_constant_pressure_does_not_stop_the_work(self):
+        self.scenes(3)
+        with mock.patch.object(resources, 'memory', lambda: {'total_bytes': 8 << 30, 'available_bytes': 0}):
+            self.assertEqual(self.rendered('--jobs', '3'), ['01', '02', '03'])
+        self.assertEqual(self.performance()['peak_concurrency'], 1)
+
+    def test_locked_scene_does_not_stop_the_others(self):
+        self.scenes(3)
+        self.rendered('--scene', '01')
+        locked = self.job / 'media/draft/01.lock'
+        with open(locked, 'a+b') as other:
+            runlog.lock(other)
+            process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3)'], pass_fds=[other.fileno()])
+        self.addCleanup(process.wait)
+        self.new_run()
+        code, output = self.render()
+        self.assertEqual(code, 0, output)
+        self.assertIn('Another command renders 01', output)
+        self.assertEqual(self.started(), ['02', '03'], 'after the other command, the clip of 01 is reused')
+        hit = next(e for e in self.run_log.events()[0] if e['event'] == 'skipped' and e['scene_id'] == '01')
+        self.assertLess(self.timeline()[0]['02'][1], runlog.parse_time(hit['timestamp']))
+        self.assertGreater(self.performance()['lock_wait_ms'], 500)
+
+    def test_resources_are_recorded(self):
+        self.scenes(2, body='SLEEP 1.3')
+        with mock.patch.object(resources, 'cpu_percent', return_value=None):  # A value that the system does not have.
+            self.rendered()
+        samples = [json.loads(line) for line in (self.run_log.dir / 'resources.jsonl').read_text().splitlines()]
+        self.assertTrue(1 <= len(samples) <= 4, samples)
+        self.assertEqual((samples[0]['running'], samples[0]['available_memory_bytes'], samples[0]['system_cpu_percent']), (2, 60 << 30, None))
+        end = next(e['metadata'] for e in self.run_log.events()[0] if 'output_validation' in e['metadata'])
+        self.assertGreater(end['cpu_time_ms'], 0)
+        self.assertGreater(end['peak_process_rss_bytes'], 1 << 20)
+        self.assertEqual(self.manifest()['01']['draft']['peak_process_rss_bytes'] > 0, True)
+        performance = self.performance()
+        self.assertEqual((performance['system_cpu_percent'], performance['min_available_memory_bytes']), ([None], 60 << 30))
+        text = runlog.to_markdown(runlog.summarize(self.run_log))
+        self.assertIn('CPU use of the computer Unavailable', text)
+        size = len(samples)
+        time.sleep(1.1)
+        self.assertEqual(len((self.run_log.dir / 'resources.jsonl').read_text().splitlines()), size, 'no sampling after the end')
+
+
 class SettingsTest(RenderTestCase):
     def test_precedence(self):
         for arguments, expected in (
@@ -474,7 +632,8 @@ class SettingsTest(RenderTestCase):
                 (('final', 'h', (1280, 720)), (1280, 720, 60)), (('draft', None, None, 29.97), (854, 480, 29.97))):
             settings = render.render_settings(*arguments)
             self.assertEqual((settings['width'], settings['height'], settings['fps']), expected)
-            self.assertEqual(settings['arguments'][2:], ['--resolution', '{},{}'.format(*expected), '--fps', str(expected[2])])
+            self.assertEqual(settings['arguments'][2:], ['--resolution', '{},{}'.format(*expected), '--fps', str(expected[2]),
+                                                           '--encoder-option', 'threads=2'])
 
     def test_invalid_settings_change_nothing(self):
         self.scenes(1)

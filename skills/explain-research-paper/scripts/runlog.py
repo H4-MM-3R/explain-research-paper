@@ -127,6 +127,19 @@ def lock(f):
             continue
 
 
+def try_lock(f):
+    """Take an exclusive lock if it is free. Return False if another process has it."""
+    try:
+        if fcntl:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            f.seek(2**31 - 2)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        return True
+    except OSError:
+        return False
+
+
 @contextlib.contextmanager
 def exclusive(f):
     lock(f)
@@ -745,6 +758,40 @@ def cache_summary(operations, events, stage):
         'estimated_avoided_render_ms': total(h.get('render_ms') for h in hits)}
 
 
+def render_performance(operations, events, stage):
+    """Describe how render.py used its workers. All values are measured, except the reasons of the scheduler."""
+    renders = [op for op in operations if op['stage'] == stage and op['end']]
+    calls = [e['metadata'] for e in events if e['stage'] == stage and e['metadata'].get('scheduling') == 'end']
+    plans = [e['metadata'] for e in events if e['stage'] == stage and e['metadata'].get('scheduling') == 'start']
+    if not renders:
+        return None
+    running = peak = 0
+    for _, change in sorted((t, change) for op in renders for t, change in ((op['begin'], 1), (op['end'], -1))):
+        running += change
+        peak = max(peak, running)
+    active, work = length(union((op['begin'], op['end']) for op in renders)), total(op['elapsed_ms'] for op in renders)
+    last = plans[-1] if plans else {}
+
+    def values(items, key):
+        return [i[key] for i in items if i.get(key) is not None]
+
+    renders_metadata = [op['metadata'] for op in renders]
+    slots, waits = sum(values(calls, 'worker_slot_ms')), values(renders_metadata, 'queue_wait_ms')
+    return {
+        'commands': len(plans), 'renders': len(renders), 'requested_workers': last.get('requested_workers'),
+        'worker_limit': last.get('worker_limit'), 'worker_limit_reason': last.get('worker_limit_reason'),
+        'scheduling_policy': last.get('scheduling_policy'), 'cpu_capacity': last.get('cpu_capacity'),
+        'available_memory_bytes_at_start': last.get('available_memory_bytes'),
+        'peak_concurrency': peak, 'effective_parallelism': work / active if active else None,
+        'worker_occupancy': sum(values(calls, 'worker_busy_ms')) / slots if slots else None,
+        'aggregate_ms': work, 'active_ms': active, 'max_queue_wait_ms': max(waits, default=None),
+        'memory_wait_ms': total(values(calls, 'memory_wait_ms')), 'lock_wait_ms': total(values(calls, 'lock_wait_ms')),
+        'cpu_time_ms': total(values(renders_metadata, 'cpu_time_ms')),
+        'peak_process_rss_bytes': max(values(renders_metadata, 'peak_process_rss_bytes'), default=None),
+        'min_available_memory_bytes': min(values(calls, 'min_available_memory_bytes'), default=None),
+        'system_cpu_percent': [c.get('system_cpu_percent') for c in calls]}
+
+
 def merge_summary(operations, steps):
     """Describe the latest merge. Its steps are parts of elapsed_ms, not additional time."""
     merges = [op for op in operations if op['stage'] == 'merge']
@@ -809,6 +856,7 @@ def summarize(run):
         'stages': stages, 'stage_overlaps': overlaps, 'scenes': scenes, 'merge': merge_summary(operations, steps),
         'preflight': preflight_summary(operations, events),
         'render_cache': {stage: cache_summary(operations, events, stage) for stage in RENDER_STAGES},
+        'render_performance': {stage: render_performance(operations, events, stage) for stage in RENDER_STAGES},
         'bottlenecks': {
             'slowest_draft_scenes': slowest('render_draft'), 'slowest_final_scenes': slowest('render_final'),
             'most_expensive_stages': sorted(
@@ -900,6 +948,28 @@ def to_markdown(summary):
                          seconds(c['render_ms']), seconds(c['estimated_avoided_render_ms'])] for stage, c in caches.items()])
         lines += [f"- {stage} renders because of {reason}: {n}" for stage, c in caches.items()
                   for reason, n in sorted(c['miss_reasons'].items())] + ['']
+    performance = {stage: p for stage, p in summary['render_performance'].items() if p}
+    if performance:
+        def gigabytes(value):
+            return 'Unavailable' if value is None else f'{value / 2**30:.2f} GiB'
+
+        def ratio(value, style):
+            return 'Unavailable' if value is None else format(value, style)
+
+        lines += ['## Rendering performance', '', 'Parallelism is aggregate work divided by active time. Occupancy is the used part of the '
+                  'worker slots. Neither is CPU use.', '']
+        lines += table(['Stage', 'Workers', 'Commands', 'Renders', 'Active time', 'Aggregate work', 'Parallelism', 'Peak', 'Occupancy',
+                        'Longest queue wait', 'Memory wait', 'Lock wait'],
+                       [[stage, f"{shown(p['worker_limit'])} ({shown(p['requested_workers'])})", str(p['commands']), str(p['renders']),
+                         seconds(p['active_ms']), seconds(p['aggregate_ms']), ratio(p['effective_parallelism'], '.2f'), str(p['peak_concurrency']),
+                         ratio(p['worker_occupancy'], '.0%'), seconds(p['max_queue_wait_ms']), seconds(p['memory_wait_ms']),
+                         seconds(p['lock_wait_ms'])] for stage, p in performance.items()])
+        for stage, p in performance.items():
+            cpu = ', '.join(f'{c:.0f}%' for c in p['system_cpu_percent'] if c is not None) or 'Unavailable'
+            lines.append(f"- {stage}: worker limit from {shown(p['worker_limit_reason'])}, order {shown(p['scheduling_policy'])}, CPU time of renders "
+                         f"{seconds(p['cpu_time_ms'])}, CPU use of the computer {cpu}, largest render process {gigabytes(p['peak_process_rss_bytes'])}, "
+                         f"lowest available memory {gigabytes(p['min_available_memory_bytes'])}")
+        lines.append('')
     merge = summary['merge']
     if merge:
         def size(value):
