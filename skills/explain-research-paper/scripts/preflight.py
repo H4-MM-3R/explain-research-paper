@@ -26,6 +26,14 @@ FILE_WRITERS = {'write', 'write_text', 'write_bytes', 'save', 'savefig', 'imwrit
 MODULE_NAMES = set(dir(builtins)) | {'__file__', '__name__', '__doc__', '__package__', '__spec__', '__loader__', '__path__',
                                      '__class__', '__annotations__', '__builtins__', '__module__', '__qualname__'}
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+# Building these objects in every frame costs milliseconds each, measured with Manim 0.22.1. Dots, lines and boxes cost much less.
+SLOW_OBJECTS = (
+    ('PERF_REDRAW_MATHTEX', ('SingleStringMathTex', 'MathTex', 'Tex'), 'Create it once and move it. Transform it if the expression changes.'),
+    ('PERF_REDRAW_TEXT', ('Text', 'MarkupText', 'Paragraph'), 'Create it once and move it, or use Number for a changing value.'),
+    ('PERF_REDRAW_NUMBER', ('DecimalNumber',), 'Use Number of visual.py with follow(), which changes only the digits.'),
+    ('PERF_REDRAW_MATRIX', ('Matrix', 'Table', 'Grid'), 'Create it once and change its cells.'),
+    ('PERF_UPDATER_ASSET_LOADING', ('ImageMobject', 'SVGMobject'), 'Load it once and move it.'),
+)
 COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 
 
@@ -237,12 +245,15 @@ class Checker:
         self.live, self.maybe = [], []
         self.attributes, self.used = set(), set()
         self.scene = self.owner = None
+        self.frame = None  # Set while a callback is checked that Manim calls in every frame.
         self.shadowed = [p for root in self.roots for p in (root / 'manim.py', root / 'manim') if p.exists()]
         self.configured = any((d / 'manim.cfg').is_file() for d in self.roots)
 
     # Findings
 
     def report(self, code, node, message, symbol=None, object_type=None, suggestion=None, severity=ERROR, module=None, position=None):
+        if self.frame and self.frame['again'] and not code.startswith('PERF_'):
+            return  # The normal check of this function reports it.
         path = (module or self.current).path
         line, column = position or (getattr(node, 'lineno', 1), getattr(node, 'col_offset', 0) + 1)
         severity = WARNING if self.conditional else severity
@@ -726,8 +737,19 @@ class Checker:
 
     def call(self, node, scope):
         function = self.visit(node.func, scope)
+        kind, target = function or (None, None)
+        callback = (kind == 'api' and getattr(target, '__name__', '') == 'always_redraw' or getattr(node.func, 'attr', '') == 'add_updater'
+                    or kind == 'local' and target.node.name == 'follow')
         for child in [*node.args, *(k.value for k in node.keywords)]:
-            self.visit(child, scope)
+            if callback and isinstance(child, ast.Lambda):
+                with self.each_frame():
+                    self.visit(child, scope)
+                continue
+            value = self.visit(child, scope)
+            if callback and isinstance(child, ast.Name) and value and value[0] == 'local' and isinstance(value[1].node, FUNCTIONS):
+                self.follow_callback(value[1])
+        if self.frame:
+            self.slow_call(node, function)
         if isinstance(node.func, ast.Name) and node.func.id == 'open' and function is None and 'open' not in self.current.bound | self.current.stars:
             mode = node.args[1] if len(node.args) > 1 else next((k.value for k in node.keywords if k.arg == 'mode'), None)
             if mode is None or isinstance(mode, ast.Constant) and str(mode.value).startswith('r'):
@@ -751,6 +773,39 @@ class Checker:
                 if member.__annotations__.get('return') in ('Self', typing.__dict__.get('Self', 'Self')):
                     return base
         return None
+
+    @contextlib.contextmanager
+    def each_frame(self, again=False, site=None):
+        before, self.frame = self.frame, {'again': again or bool(self.frame and self.frame['again']), 'site': site,
+                                          'depth': self.frame['depth'] + 1 if self.frame else 0}
+        try:
+            yield
+        finally:
+            self.frame = before
+
+    def follow_callback(self, definition, site=None):
+        """Read a function of the job once more, as part of a callback."""
+        with self.inside(definition.scope.module, definition.owner), self.each_frame(again=True, site=site):
+            if self.frame['depth'] < 4:
+                self.function(definition)
+
+    def slow_call(self, node, function):
+        """Warn about objects that a callback builds again in every frame. A slow scene is still a valid scene."""
+        kind, target = function or (None, None)
+        module, place = self.frame['site'] or (self.current, node)
+        name = target.__name__ if kind == 'api' and isinstance(target, type) else target.node.name if kind == 'local' else None
+        if kind == 'local' and isinstance(target.node, FUNCTIONS):
+            self.follow_callback(target, (module, place))
+            return
+        parents = {c.__name__ for c in target.__mro__} if kind == 'api' and isinstance(target, type) else {name}
+        found = next(((code, advice) for code, names, advice in SLOW_OBJECTS if parents & set(names)), None)
+        if kind == 'method' and target[1] in ('plot', 'plot_parametric_curve'):
+            name, found = f'{target[0].__name__}.{target[1]}', ('PERF_REDRAW_PLOT', 'Calculate the points with NumPy and use set_points_as_corners().')
+        elif getattr(node.func, 'id', '') == 'open' and not function:
+            name, found = 'open', ('PERF_UPDATER_FILE_IO', 'Read the file once, before the animation.')
+        if found:
+            self.report(found[0], place, f'{name} is built or read again in every frame. This can make the render slow.', name,
+                        suggestion=found[1], severity=WARNING, module=module)
 
     def unknown_method(self, node, cls, name):
         function = node.func

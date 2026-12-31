@@ -34,6 +34,7 @@ Each finding has a severity, a code, the scene, the file, line and column, and t
 | `UNDEFINED_NAME` | A name that nothing in the file or its imports defines |
 | `MANIM_UNKNOWN_SYMBOL`, `MANIM_UNKNOWN_METHOD`, `MANIM_INVALID_ARGUMENTS` | The installed Manim version does not have this name or method, or cannot accept these arguments |
 | `LOCAL_MODULE_SHADOWS_MANIM` | A file of the job has the name `manim` |
+| `PERF_...` | Warning: a callback builds slow objects in every frame. See `animation.md`. |
 | `CHECK_INCOMPLETE` | Warning: the check itself stopped. The scene is rendered. |
 
 A finding is an error only if the code certainly runs and the type is certain. In code that possibly does not run (`if`, `try`, `while`, after a possible early return), it is a warning. Warnings do not block a render. Functions that the scene does not use are not checked.

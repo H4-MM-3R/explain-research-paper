@@ -35,6 +35,7 @@ QUERY, KEY, WEIGHT = STYLE["accents"][0], STYLE["accents"][1], STYLE["highlight"
 | `make_node`, `connect(a, b, *corners)` | A labeled box, and an arrow between two objects, straight or with corners |
 | `main_region(self)`, `.columns(2, 1)` | The area above the caption, and parts of it |
 | `place(object, region, side)`, `fit(object, region)` | Position. `fit` also shrinks, but not below readable text. |
+| `Number(value, form)`, `follow(object, update, *trackers)`, `release(...)` | Values that change during an animation. See `animation.md`. |
 | `attach(label, target, UP, avoid=[...])` | A label beside its target. It tries the other sides if the first one is occupied. |
 
 Use Manim directly for all else, such as `arrange`, `next_to`, `align_to`, axes and curves. Do not use a part that makes the code harder to read.

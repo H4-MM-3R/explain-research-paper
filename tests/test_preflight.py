@@ -29,19 +29,32 @@ class Mobject:
     def next_to(self, other, direction=None, buff=0.25) -> 'Self': ...
     def add_updater(self, function, index=None) -> 'Self': ...
     def get_center(self) -> 'Point3D': ...
+    def become(self, mobject) -> 'Self': ...
 class VMobject(Mobject):
     def set_points_as_corners(self, points) -> 'Self': ...
     def set_fill(self, color=None, opacity=None) -> 'Self': ...
 class TipableVMobject(VMobject):
     def add_tip(self, tip=None, tip_length=None, tip_width=None) -> 'Self': ...
-class Line(TipableVMobject): ...
+class Line(TipableVMobject):
+    def __init__(self, *args, **kwargs): ...
 class Arrow(Line):
     def __init__(self, *args, buff=0.25, **kwargs): ...
 class Square(VMobject): ...
 class VGroup(VMobject):
     def __init__(self, *mobjects, **kwargs): ...
+    def add(self, *mobjects) -> 'Self': ...
 class Text(VMobject):
     def __init__(self, text, font_size=48, **kwargs): ...
+class MathTex(VMobject):
+    def __init__(self, *strings, **kwargs): ...
+class DecimalNumber(VMobject):
+    def __init__(self, number=0, **kwargs): ...
+class Matrix(VMobject):
+    def __init__(self, matrix, **kwargs): ...
+class Dot(VMobject):
+    def __init__(self, point=None, **kwargs): ...
+class Axes(VGroup):
+    def plot(self, function, x_range=None, **kwargs) -> 'ParametricFunction': ...
 class SVGMobject(VMobject):
     def __init__(self, file_name=None, **kwargs): ...
 class ValueTracker(Mobject):
@@ -206,8 +219,8 @@ class RuleTest(CheckCase):
             with self.subTest(body=body):
                 self.assertEqual(self.codes(self.body(body, 'from manim import *\ndef make(): return Arrow()')), [])
 
-    def test_valid_patterns_have_no_findings(self):
-        self.assertEqual(self.check('''
+    def test_valid_patterns_have_no_errors(self):
+        findings = self.check('''
             from manim import *
             import math as m2
 
@@ -250,7 +263,38 @@ class RuleTest(CheckCase):
                     match value:
                         case [first, *rest]:
                             print(first, rest)
-            '''), [])
+            ''')
+        self.assertEqual([(f['severity'], f['code']) for f in findings], [('warning', 'PERF_REDRAW_TEXT')], 'the label is slow, but valid')
+
+    def perf(self, body, header='from manim import *'):
+        findings = self.body('t = ValueTracker(0)\n' + body, header)
+        self.assertEqual({f['severity'] for f in findings} - {'warning'}, set(), findings)
+        return [(f['code'], f['line']) for f in findings]
+
+    def test_slow_objects_in_callbacks(self):
+        for body, code in (
+                ('x = always_redraw(lambda: MathTex(str(t.get_value())))', 'PERF_REDRAW_MATHTEX'),
+                ('x = always_redraw(lambda: VGroup(Dot(), Text("a")).shift(UP))', 'PERF_REDRAW_TEXT'),
+                ('x = VGroup()\nx.add_updater(lambda m: m.become(DecimalNumber(t.get_value())))', 'PERF_REDRAW_NUMBER'),
+                ('x = always_redraw(lambda: Matrix([[1]]))', 'PERF_REDRAW_MATRIX'),
+                ('ax = Axes()\nx = always_redraw(lambda: ax.plot(lambda v: v))', 'PERF_REDRAW_PLOT'),
+                ('x = always_redraw(lambda: SVGMobject("/x/y.svg"))', 'PERF_UPDATER_ASSET_LOADING'),
+                ('x = VGroup()\nx.add_updater(lambda m: open("/x/y").read())', 'PERF_UPDATER_FILE_IO')):
+            with self.subTest(body=body):
+                self.assertEqual(self.perf(body), [(code, 5 + body.count('\n'))])
+        self.assertEqual(self.perf('def bars():\n    g = VGroup()\n    for i in range(3):\n        g.add(DecimalNumber(i))\n    return g\nx = always_redraw(bars)'),
+                         [('PERF_REDRAW_NUMBER', 8)], 'a named function')
+        self.assertEqual(self.perf('x = always_redraw(lambda: label("a"))', 'from manim import *\ndef label(s): return MathTex(s)'),
+                         [('PERF_REDRAW_MATHTEX', 6)], 'at the call in the callback, not in the helper')
+
+    def test_cheap_callbacks_have_no_warning(self):
+        for body in (
+                'x = always_redraw(lambda: Dot([t.get_value(), 0, 0]))', 'x = always_redraw(lambda: Line(LEFT, RIGHT))',
+                'x = MathTex("a")\nx.add_updater(lambda m: m.next_to(LEFT, UP))',
+                'x = always_redraw(lambda: make(t))', 'x = Text("a")\ny = lambda: Text("b")\ny()',
+                'ax = Axes()\ny = ax.plot(lambda v: v)\nself.play(Create(y), t.animate.set_value(1))'):
+            with self.subTest(body=body):
+                self.assertEqual(self.perf(body, 'from manim import *\nfrom math import floor as make'), [])
 
     def test_code_is_never_run(self):
         marker = self.job / 'ran'
@@ -411,6 +455,17 @@ class CoordinatorTest(test_render.RenderTestCase):
             self.assertEqual(len(self.operations('error')), 1)
         self.scene('07')
         self.assertEqual(self.rendered(), [])
+
+    def test_performance_warnings_do_not_block(self):
+        self.write('scenes/01.py', 'from manim import *\nclass Scene01(Scene):\n    def construct(self):\n'
+                                   '        self.add(always_redraw(lambda: MathTex("a")))\n        self.wait()\n')
+        code, output = self.render()
+        self.assertEqual((code, self.started()), (0, ['01']))
+        self.assertIn('WARNING PERF_REDRAW_MATHTEX\n  Scene 01, scenes/01.py:4:', output)
+        summary = runlog.summarize(self.run_log)
+        self.assertEqual((summary['preflight']['warnings'], summary['preflight']['failed'], summary['failures']), (1, 0, []))
+        self.assertIn('Scene 01 attempt 1: warning PERF_REDRAW_MATHTEX, scenes/01.py:4, MathTex', runlog.to_markdown(summary))
+        self.assertEqual(self.rendered(), [], 'the clip stays valid')
 
     def test_check_without_a_render(self):
         self.scene('01')

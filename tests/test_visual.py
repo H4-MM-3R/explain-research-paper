@@ -137,6 +137,79 @@ class ComponentTest(VisualCase):
         self.assertEqual(mn.ManimColor(scene.camera.background_color).to_hex().lower(), v.STYLE['background'])
 
 
+class AnimationTest(VisualCase):
+    def test_number_changes_digits_in_place(self):
+        number = v.Number(0.12, color='#ff0000').scale(0.5).shift(2 * mn.RIGHT)
+        parts, left = list(number.submobjects), number.get_left()[0]
+        first = number[0].points.copy()
+        number.set_value(0.19)
+        np.testing.assert_array_equal(number[0].points, first)
+        for value in (0.99, 0.10, 7.77):
+            self.assertIs(number.set_value(value), number)
+            self.assertAlmostEqual(number.get_left()[0], left, 1)
+        self.assertTrue(all(a is b for a, b in zip(parts, number.submobjects)), 'Manim keeps a list of the parts during an animation')
+        self.assertEqual((number.string, number.get_value()), ('7.77', 7.77))
+        self.assertEqual({p.get_fill_color().to_hex().lower() for p in number}, {'#ff0000'})
+        self.assertAlmostEqual(v.text_sizes(number)[0][1], v.STYLE['math'] / 2, 0)
+        reference = mn.DecimalNumber(7.77, num_decimal_places=2, font_size=v.STYLE['math'] / 2)
+        self.assertAlmostEqual(number.height, reference.height, 2)
+        self.assertAlmostEqual(number.width, reference.width, 1)
+
+    def test_number_formats(self):
+        signed = v.Number(-1.5, '{:+.1f}')
+        self.assertAlmostEqual(signed[0].get_y(), signed[1].get_y(), 1, 'the sign is at the middle of the digits')
+        self.assertLess(signed[2].get_top()[1], signed[1].get_y())
+        self.assertEqual(signed.set_value(20).string, '+20.0')
+        count = v.Number(1, '{:.0f}', length=3)
+        self.assertGreater(count.set_value(100).width, 2 * count.copy().set_value(1).width)
+        self.assertEqual(count.string, '100', 'a copy is independent')
+        with self.assertRaisesRegex(ValueError, 'length'):
+            count.set_value(1000)
+        with self.assertRaisesRegex(ValueError, 'only'):
+            v.Number(1, '{:.0%}')
+
+    def test_follow_and_release(self):
+        tracker, calls = mn.ValueTracker(0), []
+        dot = mn.Dot(color='#ff0000')
+        other = dot.add_updater(lambda m: calls.append('other')).updaters[0]
+        self.assertIs(v.follow(dot, lambda m: (calls.append('move'), m.move_to([tracker.get_value(), 0, 0])), tracker), dot)
+        for _ in range(3):
+            dot.update()
+        self.assertEqual(calls.count('move'), 1, 'no work while the value stays the same')
+        tracker.set_value(2)
+        dot.update()
+        self.assertEqual((calls.count('move'), dot.get_x(), dot.get_color().to_hex().lower()), (2, 2, '#ff0000'))
+        v.release(mn.VGroup(dot))
+        self.assertEqual(dot.updaters, [other])
+        tracker.set_value(3)
+        dot.update()
+        self.assertEqual(dot.get_x(), 2)
+
+    def test_examples_of_the_guide(self):
+        """Run every example, and compare the result with a render that builds the objects again."""
+        guide = (SCRIPTS.parent / 'references/animation.md').read_text()
+        examples = guide.split('```python\n')[1:]
+        self.assertEqual(len(examples), 3)
+        test = self
+
+        class Guide(v.Explainer):
+            def construct(self):
+                names = {**vars(v), **vars(mn), 'self': self, 'axes': mn.Axes(x_range=[0, 6, 1], y_range=[-1.5, 1.5, 1])}
+                exec('from visual import *\n' + ''.join(e.split('```')[0] for e in examples), names)
+                test.names = names
+                self.play(mn.ReplacementTransform(names['value'], v.Number(1)), mn.FadeOut(names['dot']), run_time=0.1)
+                test.assertEqual(v.check_layout(self, 'end', visual={'grid': names['grid']}, overlay={'frame': names['frame']}), [])
+        with mn.tempconfig({'dry_run': True, 'quality': 'low_quality', 'progress_bar': 'none'}), contextlib.redirect_stdout(io.StringIO()):
+            Guide().render()
+        names = self.names
+        np.testing.assert_allclose(names['dot'].get_center(), names['axes'].c2p(3, np.sin(3)), atol=1e-6)
+        self.assertEqual(names['value'].string, '0.14')
+        plot = names['axes'].plot(lambda x: np.sin(x + 1), x_range=[0, 6, 0.02], use_smoothing=False)
+        np.testing.assert_allclose(names['wave'].get_end(), plot.get_end(), atol=1e-6)
+        self.assertAlmostEqual(names['bar'].height, 1)
+        np.testing.assert_allclose(names['frame'].get_center(), names['grid'].cell(0, 1).get_center(), atol=1e-6)
+
+
 class CheckTest(VisualCase):
     """The first seven tests are the fixtures for defects of earlier videos."""
 

@@ -1,4 +1,4 @@
-"""Shared visual foundation for scenes: style, text, a few mathematical objects, and layout checks.
+"""Shared visual foundation for scenes: style, text, a few mathematical objects, efficient updates, and layout checks.
 
 This file is a copy that belongs to its job. Import it with "from visual import *". Everything returns normal Manim objects, so use
 any Manim method on them. Put colors and helpers of the paper into common.py. See references/visual.md of the skill.
@@ -11,7 +11,7 @@ import time
 from manim import *
 import numpy as np
 
-VISUAL_VERSION = 1
+VISUAL_VERSION = 2
 
 # Defaults for all scenes. common.py can change them with configure().
 STYLE = {
@@ -115,9 +115,9 @@ def make_text(string, size=None, color=None, weight=NORMAL):
     """Text with even letter spacing. Tags such as <sub>k</sub> are allowed."""
     size = size or STYLE["size"]
     # Large text that is scaled down has better spacing. Pango breaks lines that are too long at sizes above 48.
-    kind = MarkupText if re.search(r"</\w+>", string) else Text
-    result = kind(string, font=STYLE["font"], font_size=48, color=color or STYLE["text"], weight=weight).scale(size / 48)
-    return _remember_size(result, size)
+    options = {"font": STYLE["font"], "font_size": 48, "color": color or STYLE["text"], "weight": weight}
+    result = MarkupText(string, **options) if re.search(r"</\w+>", string) else Text(string, **options)
+    return _remember_size(result.scale(size / 48), size)
 
 
 def make_label(string, at=ORIGIN, size=None, color=None, weight=NORMAL, side=ORIGIN):
@@ -303,6 +303,96 @@ def attach(mobject, target, side=UP, gap=0.15, avoid=()):
             return mobject
     _report(None, "attach", [_finding("warning", "LAYOUT_LABEL_NOT_PLACED", "No side of the target is free for the label.")])
     return mobject.next_to(target, side, buff=gap)
+
+
+# --- Values that change ---------------------------------------------------------------
+
+def follow(mobject, update, *trackers):
+    """Call update(mobject) now, and in each frame in which a tracker has a new value. Return the object.
+
+    A normal updater and always_redraw work in every frame, also while nothing changes. Use them for motion that no tracker controls.
+    Call release() when the object does not have to follow any more.
+    """
+    last = [None]
+
+    def updater(m):
+        now = [t.get_value() for t in trackers]
+        if now != last[0]:
+            last[0] = now
+            update(m)
+
+    updater.from_follow = True
+    return mobject.add_updater(updater, call_updater=True)
+
+
+def release(*mobjects):
+    """End follow() for objects and their parts. Other updaters stay. Until then, Manim draws the object and all above it in every frame."""
+    for mobject in mobjects:
+        for part in mobject.get_family():
+            for updater in [u for u in part.updaters if getattr(u, "from_follow", False)]:
+                part.remove_updater(updater)
+
+
+class Number(VGroup):
+    """A number that can change in every frame at low cost: set_value() only exchanges the digits that differ.
+
+    The left end stays in place, and all digits have the same width, so the number does not shake. form is a Python format,
+    such as "{:.2f}" or "{:+.0f}". Signs, digits and points are possible. length is the largest number of characters.
+    """
+
+    CHARACTERS = "0123456789.+-"
+
+    def __init__(self, value=0, form="{:.2f}", size=None, color=None, length=None):
+        super().__init__()
+        self.form, self.value, self.string = form, value, ""
+        # LaTeX sets all characters at once, which is much faster than one after the other. Each one keeps its height above the line.
+        line = SingleStringMathTex("".join(self.CHARACTERS))
+        low = line[0].get_bottom()[1]
+        self.glyphs = {c: (part.points - [part.get_left()[0], low, 0], part.width) for c, part in zip(self.CHARACTERS, line)}
+        size = size or STYLE["math"]
+        self.start = [np.zeros(3), size / 48]  # Lower left corner of the number and its scale, before it has digits.
+        for _ in range(length or max(6, len(form.format(value)) + 2)):
+            self.add(VMobject(fill_color=color or STYLE["text"], fill_opacity=1, stroke_width=0))
+        self.set_value(value)
+        self.center()
+        _remember_size(self, size)
+
+    def places(self, string):
+        """The x position of each character at scale 1."""
+        result, x, digit = [], 0.0, max(self.glyphs[c][1] for c in "0123456789")
+        for character in string:
+            width = self.glyphs[character][1]
+            space = digit if character.isdigit() else width
+            result.append(x + (space - width) / 2)
+            x += space + 0.048
+        return result
+
+    def set_value(self, value):
+        string = self.form.format(value)
+        self.value = value
+        if string == self.string:
+            return self
+        if set(string) - set(self.CHARACTERS):
+            raise ValueError(f"Number shows only {self.CHARACTERS}, not {string!r}. Put units and symbols beside it.")
+        if len(string) > len(self.submobjects):
+            raise ValueError(f"{string} needs more characters than Number(..., length={len(self.submobjects)})")
+        if self.string:  # Read position and scale from a character that is shown now, because the number can have moved.
+            index = next(i for i, c in enumerate(self.string) if c.isdigit())
+            points, now = self.glyphs[self.string[index]][0], self.submobjects[index].points
+            scale = np.ptp(now[:, 1]) / np.ptp(points[:, 1])
+            self.start = [now.min(axis=0) - scale * np.array([self.places(self.string)[index], points[:, 1].min(), 0]), scale]
+        origin, scale = self.start
+        same = len(string) == len(self.string) and [c.isdigit() for c in string] == [c.isdigit() for c in self.string]
+        for i, (part, x) in enumerate(zip(self.submobjects, self.places(string))):
+            if not (same and string[i] == self.string[i]):
+                part.points = origin + scale * (self.glyphs[string[i]][0] + [x, 0, 0])
+        for part in self.submobjects[len(string):]:
+            part.points = np.zeros((0, 3))
+        self.string = string
+        return self
+
+    def get_value(self):
+        return self.value
 
 
 # --- Layout checks ------------------------------------------------------------------

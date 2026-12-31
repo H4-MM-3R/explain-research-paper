@@ -49,6 +49,8 @@ For the final clips, `auto` was as fast as 8 workers and left more memory free. 
 
 More workers are not always faster. Each render becomes slower if others run: with 8 workers, a draft took 2.4 times as long as alone. The longest scene also sets a minimum for the total time. More than 8 workers were not tested.
 
+The code of a scene can matter more than the number of workers. See `animation.md` for objects that change in every frame.
+
 ## Reading the summary
 
 - **Parallelism**: aggregate work / active time. It is not a speedup, because renders slow each other down. For a speedup, compare the total times of the same work.
