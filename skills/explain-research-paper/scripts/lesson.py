@@ -11,6 +11,8 @@ from pathlib import Path
 SECTIONS = ('Source', 'Research problem', 'Contributions', 'Viewer', 'Central question', 'Concepts', 'Terms', 'Running example', 'Formal core',
             'Visual vocabulary', 'Story', 'Scenes', 'Evidence', 'Limits', 'Recap')
 ROLES = ('essential', 'supporting', 'background')
+DEPTHS = ('core', 'supporting', 'background')
+STEPS = ('Known', 'New', 'Depth')  # Newer plans have these for each scene. Older ones have none of them.
 FIELDS = ('Purpose', 'Teaches', 'Incoming', 'Beats', 'Source', 'Outgoing', 'Next')
 
 
@@ -139,7 +141,9 @@ def check(text):
     problems += [f'`{t}` is twice in the visual vocabulary' for t in sorted({t for t in things if things.count(t) > 1})]
 
     taught, before, last, seen, numbers = set(), None, 0, set(), set()
-    for title, body in sections(parts.get('Scenes', ''), 3).items():
+    scenes = sections(parts.get('Scenes', ''), 3)
+    stepwise = any(fields(body).get(f) for body in scenes.values() for f in STEPS)
+    for title, body in scenes.items():
         match = re.match(r'Scene (\d+)', title)
         if not match:
             problems.append(f'Scene heading needs a number, such as "Scene 01: ...": {title}')
@@ -152,6 +156,10 @@ def check(text):
         problems += [f'{scene} has no "{f}"' for f in FIELDS if not data.get(f)]
         if parts.get('Contributions') and not data.get('Paper'):  # A plan of an older version gets only one message for the missing part.
             problems.append(f'{scene} has no "Paper"')
+        if stepwise:
+            problems += [f'{scene} has no "{f}"' for f in STEPS if not data.get(f)]
+            if data.get('Depth') and data['Depth'].split()[0] not in DEPTHS:
+                problems.append(f'{scene} needs a depth: {", ".join(DEPTHS)}')
         if len(re.findall(r'^\s*\d+\. ', data.get('Beats', ''), re.M)) < 2:
             problems.append(f'{scene} needs at least two beats')
         incoming, outgoing = (set(names(data.get(f, ''))) for f in ('Incoming', 'Outgoing'))

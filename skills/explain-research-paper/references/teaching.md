@@ -35,6 +35,62 @@ Introduce a term as a short label, an annotation of the formula, or a caption: "
 
 **The paper on the screen.** The first scene shows the title, the authors in short form and the year for a few seconds, and then the problem. It also says what kind of answer the paper proposes. Name each scene in the plan by its technical subject, if useful together with its question.
 
+## Explain a new term step by step
+
+Simplify the explanation, not the knowledge. The official terms, the mathematics and the parts of the system stay. What changes is how the viewer gets to them.
+
+**What does the viewer need first?** For each new thing in a scene, decide one of these, and write it under `New` in the plan:
+
+- known: an earlier scene explained it, or the viewer in the plan knows it. Write what the scene builds on under `Known`.
+- demonstrated: the viewer needs it to follow the mechanism. Show the operation.
+- brief definition: one short sentence is sufficient.
+- out of scope: do not use it, or say that it is left out.
+
+To understand one advanced concept does not mean to understand the next one. A viewer who can follow the main mechanism may still not know a learned matrix, a quorum or an error metric.
+
+**The steps** for a term that needs a demonstration:
+
+1. Show why something is needed.
+2. Take the running example, or a smaller one if its numbers would hide the operation.
+3. Do the operation on the screen, with values.
+4. Give the official name.
+5. Say in one short sentence what it means.
+6. Show the formula or rule, and connect each symbol to the picture.
+7. Say what it does for the contribution of the paper.
+
+Change the order if it teaches better. Explain one unfamiliar operation before the next one depends on it. Three new terms in one sentence explain nothing.
+
+**A part of a system** needs more than a label: what goes in, what the part does, what comes out, why this is useful, and which part uses the result.
+
+**Depth.** Give each scene one value under `Depth`:
+
+- core: the contribution. Show each step of the operation, with values and the formal definition.
+- supporting: needed to understand the contribution or the complete system. Show what it does and why, on one small example.
+- background: one sentence or a label.
+
+Two parts with the same depth get a similar treatment. A typical mistake: the first mechanism gets four scenes, and then eight parts share one minute. If a scene must explain more than two or three new things, divide it. A longer video is better than a list of names. There is no fixed number of scenes.
+
+**A measurement is also a new term.** Explain what a metric counts, and what it does not show, before the first result. A smaller number of operations is not the same as less time.
+
+## Simple technical language
+
+Use these rules for captions, labels, definitions and the plan. They follow the principles of simplified technical English, but they are not a formal standard.
+
+- One idea in each sentence, usually at most 25 words, in the active voice. A caption is shorter.
+- One name for each thing, in all scenes. Do not change the word for variety.
+- Write an abbreviation in full, or explain it, at its first use.
+- Say what happens to what: "Multiply x by the matrix", not "a transformation is applied".
+- Leave out decoration such as "powerful" or "seamlessly".
+- Keep the official term. If the simple words are less exact than the term, show both.
+
+| Weak | Better |
+| --- | --- |
+| Each head applies independent learned projections to the representations. | Each head multiplies x by its own matrix. This is a learned projection. Training finds the numbers. |
+| The concatenated outputs undergo an output projection. | Place the results next to each other: concatenation. One more learned matrix combines them: the output projection. |
+| Quorum intersection guarantees that reads observe the latest committed write. | Each write reaches 2 of 3 servers, and each read asks 2 of 3. So at least one server knows the newest value. Such a group is a quorum. |
+
+Check that the better sentence is still correct. Do not copy these sentences into other videos.
+
 Choose the form that fits the subject: vectors and transformations, the execution of an algorithm step by step, messages and states over time, a proof that builds a figure, or a comparison of measurements. Do not force every paper into arrows and matrices.
 
 ## Motivate each mechanism
@@ -48,7 +104,7 @@ Show the need before the solution:
 
 The failure must be real. Do not make an older method worse than it is, and do not claim that the authors had this reason if the paper does not say so.
 
-For the core contribution, cover what it does, how it works, why it is needed, what changes because of it, and what it costs. Minor parts need less.
+For the core contribution, cover what it does, how it works, why it is needed, what changes because of it, and what it costs. Supporting parts need what they do and why.
 
 ## Mathematics as part of the picture
 
@@ -109,6 +165,12 @@ Then read the plan as the viewer, one time, and correct what fails:
 - Does every claim have a source, and is every invented example marked?
 - Does the viewer see which paper this is, what existed before, and what is new?
 - Does each essential term have a scene that shows its name, and does each central mechanism reach its formal definition?
+- Is each new term known, demonstrated or defined before something depends on it?
+- Does each core mechanism show why it exists, and each part its input, operation and output?
+- Is the operation visible before its unfamiliar mathematics?
+- Does the depth stay the same until the end? Which scene introduces the most new things, and should it be divided?
+- Do the simple sentences still have the exact technical meaning?
+- Is it clear how the parts depend on each other, and what each one does for the contribution?
 - Could the viewer now open the paper and recognize its terms and its main equation, algorithm or theorem?
 
 Then write the scenes. Do not repeat the review to make the plan perfect.

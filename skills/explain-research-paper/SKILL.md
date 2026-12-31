@@ -25,15 +25,16 @@ Read `references/logging.md` before the first command. Logs are required for eve
 
 ## 2. Plan the lesson
 
-Explain this paper, not only its general topic. The viewer needs three layers in the video itself: the intuition, the technical mechanism with its official name, and what the paper contributes. Intuition explains the official terms and never replaces them. Read `references/teaching.md`, then write `lesson.md` in this order. `templates/lesson.md` has the structure, `examples/attention/` is a complete plan with two scenes, and `examples/raft/` a plan for a systems paper.
+Explain this paper, not only its general topic. The viewer needs three layers in the video itself: the intuition, the technical mechanism with its official name, and what the paper contributes. Intuition explains the official terms and never replaces them. Simplify the explanation, not the knowledge. Read `references/teaching.md`, then write `lesson.md` in this order. `templates/lesson.md` has the structure, `examples/attention/` is a complete plan with two scenes, and `examples/raft/` a plan for a systems paper.
 
 1. Read the relevant parts of the paper. Note page, section, equation, figure or table for each claim. Separate claims of the paper, invented examples and your own interpretation. Write the research problem, the earlier approaches, the contributions (new, adapted or adopted) and the official terms, each with its source and the scene that shows it.
 2. Define the viewer, one central question, and the concepts in the order in which they depend on each other. The order of the paper is usually not the order of the lesson.
 3. Choose one running example for the whole video. Put its inputs into `scenes/example.py` and calculate all other numbers there.
 4. Plan scenes as a chain: a simple idea fails on the example, the mechanism solves it and gets its official name and formal definition, and the result raises the next question. The first scene also names the paper on the screen, and the last one sums up its contribution. Each beat has a visual action and an insight. Write which objects each scene receives and leaves.
-5. Run `python <skill>/scripts/lesson.py <job>/lesson.md` and correct what it reports. A plan of an older version only needs the new sections. Then review the plan once with the questions in `teaching.md`. Do not repeat the review.
+5. Explain step by step. For each new term, decide if the viewer knows it, needs a demonstration, or needs a brief definition. Show the need and the operation on the example, then give the official name, a short definition and the formula. Explain one unfamiliar operation before the next depends on it. Each part of a system needs its input, operation, output and reason, not only a label. Keep the same depth until the last scene, and divide a scene that must explain too many new things.
+6. Run `python <skill>/scripts/lesson.py <job>/lesson.md` and correct what it reports. A plan of an older version only needs the new sections. Then review the plan once with the questions in `teaching.md`. Do not repeat the review.
 
-All of this is stage `lesson_planning`. Do not write scenes before the plan is complete. Use as many scenes as the question needs, usually 3–6 for one concept and 5–9 for a whole paper. Use simple precise English, and the terms of the paper.
+All of this is stage `lesson_planning`. Do not write scenes before the plan is complete. Use as many scenes as the question needs, often 3–6 for one concept and 6–15 for a whole paper. Do not combine scenes only to keep the video short. Use simple precise English: one idea in each sentence, active voice, one name for each thing, and the terms of the paper.
 
 The video is silent, so the picture must carry the explanation. Read `references/quality.md` before you write scenes. Use short captions and labels, not paragraphs. A caption stays for at least max(3, word_count / 2.5) seconds, and difficult steps need longer.
 

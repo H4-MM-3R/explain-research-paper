@@ -125,6 +125,16 @@ class StructureTest(unittest.TestCase):
         old = old.replace('- Paper: x\n', '').replace('- On screen: x, scene 01\n', '- Paper: x\n')
         self.assertEqual(lesson.check(old), [f'Section "{s}" is missing or empty' for s in ('Research problem', 'Contributions', 'Terms', 'Formal core', 'Recap')])
 
+    def test_steps_of_newer_plans(self):
+        """Known, New and Depth are for all scenes or for none, so that older plans stay valid."""
+        newer = re.sub(r'(- Teaches: .*\n)', r'\1- Known: x\n- New: x (demonstrated)\n- Depth: core\n', PLAN)
+        self.assertEqual(newer.count('- Depth: core'), 2)
+        self.assertEqual(lesson.check(newer), [])
+        self.assertEqual(lesson.check(newer.replace('- Depth: core\n', '- Depth: deep\n', 1)), ['Scene 01 needs a depth: core, supporting, background'])
+        self.assertEqual(lesson.check(newer.replace('- Known: x\n', '', 1)), ['Scene 01 has no "Known"'])
+        only_one = PLAN.replace('- Teaches: `sum`\n', '- Teaches: `sum`\n- Depth: core\n')
+        self.assertEqual(lesson.check(only_one), ['Scene 01 has no "Known"', 'Scene 01 has no "New"', 'Scene 02 has no "Known"', 'Scene 02 has no "New"', 'Scene 02 has no "Depth"'])
+
     def test_terms_in_the_scene_code(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

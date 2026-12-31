@@ -53,9 +53,12 @@ Role: essential, supporting or background. Scene: where the viewer first reads t
 ## Scenes
 
 ### Scene 01: <technical subject, if useful with its question>
-- Purpose: <how it helps to answer the central question>
+- Purpose: <why this scene exists, and how it helps to answer the central question>
 - Paper: <contribution such as C1, and how the viewer sees its role in the paper>
 - Teaches: `first-concept`
+- Known: <what the scene builds on, from earlier scenes or the viewer>
+- New: <each new term or prerequisite, and if it is demonstrated or gets a brief definition>
+- Depth: core
 - Incoming: nothing
 - Beats:
   1. <visual action> → <insight>

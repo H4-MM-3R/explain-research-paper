@@ -84,7 +84,7 @@ Check the video against the paper before relying on it.
 | `├── SKILL.md` | Workflow the agent follows |
 | `├── references/` | Setup notes, teaching and quality rules, and visual, animation, rendering, performance, preflight and logging references, read when needed |
 | `├── templates/` | Lesson plan, shared visual module that each job copies, and three short example scenes |
-| `├── examples/` | Complete lesson plan for "Attention Is All You Need" with two scenes, a plan for Raft, and a sketch for a mathematical paper |
+| `├── examples/` | Complete lesson plan for "Attention Is All You Need" with two scenes, a plan for Raft, and sketches for a mathematical and a systems paper |
 | `├── scripts/lesson.py` | Checks the structure of a lesson plan, and lists where scene code names the official terms (standard library only) |
 | `├── scripts/video.py` | Helper with `fetch`, `frames`, `boundaries` and `merge` commands (standard library only) |
 | `├── scripts/render.py` | Renders changed scenes and reuses valid clips (standard library only) |

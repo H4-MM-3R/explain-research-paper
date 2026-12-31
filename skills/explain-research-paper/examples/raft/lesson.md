@@ -79,6 +79,9 @@ Five servers should store the same commands. If each one accepts commands alone,
 - Purpose: shows the failure without agreement and asks the central question
 - Paper: C1. Title, authors and year at the start. Raft is named as the proposal, and Paxos as the established algorithm that already solves the problem
 - Teaches: `log`
+- Known: what a server is, and that it can fail
+- New: consensus, replicated log (demonstrated), Raft, Paxos (only the name)
+- Depth: supporting
 - Incoming: nothing
 - Beats:
   1. The name of the paper stands above five empty `rows` → one paper, one problem.
@@ -94,6 +97,9 @@ Five servers should store the same commands. If each one accepts commands alone,
 - Purpose: shows how a new leader is found without a judge
 - Paper: C2 and C3. The random time is the change that the paper adds to heartbeats
 - Teaches: `majority`, `term`, `election`
+- Known: replicated log, leader
+- New: term, election timeout, candidate, vote, majority (demonstrated)
+- Depth: core
 - Incoming: `rows`, `leader`
 - Beats:
   1. The leader turns gray and its heartbeats stop. The `clock` of each server runs → an election timeout detects the failure.
@@ -109,6 +115,9 @@ Five servers should store the same commands. If each one accepts commands alone,
 - Purpose: completes the algorithm and answers the question
 - Paper: C1 and C3. The rule for commitment and the election restriction are the safety part of Raft
 - Teaches: `replication`, `commitment`, `restriction`
+- Known: leader election, majority
+- New: log replication, committed, election restriction (demonstrated one after the other)
+- Depth: core
 - Incoming: `rows`, `leader`, `votes`
 - Beats:
   1. x=3 moves from the leader to two other rows → log replication.
@@ -125,6 +134,9 @@ Five servers should store the same commands. If each one accepts commands alone,
 - Purpose: connects the evidence to both claims, and answers the central question
 - Paper: C1 and C2, each with its own evidence
 - Teaches: `commitment`
+- Known: the complete algorithm
+- New: median (brief definition)
+- Depth: supporting
 - Incoming: nothing, because measurements replace the servers
 - Beats:
   1. 43 marks for students, 33 of them change color → better answers about Raft than about Paxos.

@@ -20,6 +20,10 @@ Look at actual frames of the start, the middle and the end, and of each importan
 - Was every symbol introduced before its use?
 - Can the viewer read the official name of the mechanism, long enough, and see what it refers to?
 - Does an everyday word replace an official term that the viewer needs?
+- Does the scene explain each new term, or only show it? Is the operation visible, and does its result have correct numbers?
+- Does the viewer have everything that this step needs from earlier scenes?
+- Are there too many new things or too much text at one time? Then divide the beat or the scene.
+- Is there enough time for a difficult step?
 - Is a step missing between two states?
 - Does the scene continue the picture and the example of the scene before?
 - Does it end with an insight, and a reason for the next scene?
@@ -33,10 +37,12 @@ Answer once for the whole video, from frames and not from the code or the plan:
 - Is each essential term visible in its scene, and connected to the picture?
 - Is each central equation, rule or theorem explained in the notation of the paper?
 - Is the small example clearly different from the real system?
-- Do the assembled parts have their official names?
+- Do the assembled parts have their official names, and did the viewer see what each one does?
+- Is the second half explained as carefully as the first?
+- Is each metric explained before its results?
 - Do the results name task, metric and comparison, and claim no more than they show?
 - Does the end answer the central question and state the contribution?
 
 A frame for a term: `ffmpeg -ss <seconds> -i <clip> -frames:v 1 <image>`. A defect in the video needs a repair. A weakness that you see only in the plan is a note for the report.
 
-Say in the final report which of these you could not check. Looking at frames is not the same as watching the video.
+Say in the final report which of these you could not check, and which answers come from the source code and not from rendered frames. Looking at frames is not the same as watching the video.
