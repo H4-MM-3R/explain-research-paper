@@ -2,7 +2,7 @@
 
 An agent skill that turns an arXiv URL, a local PDF, or one section of a paper into a silent, self-explanatory [Manim](https://www.manim.community/) video, rendered locally.
 
-Your coding agent reads the paper, plans a lesson with page and equation references, writes the scenes, renders them, inspects the frames, and joins the clips. The skill needs no separate model API key, server, or cloud renderer.
+Your coding agent reads the paper, plans a lesson that connects each idea to the terms and contributions of the paper, with page and equation references, writes the scenes, renders them, inspects the frames, and joins the clips. The skill needs no separate model API key, server, or cloud renderer.
 
 ## Requirements
 
@@ -64,7 +64,7 @@ Each job gets its own directory, containing:
 | Path | Contents |
 | --- | --- |
 | `explanation.mp4` | The finished video |
-| `lesson.md` | Scene plan with references to the paper |
+| `lesson.md` | Contributions and terms of the paper, and the scene plan with references |
 | `scenes/` | Editable Manim source |
 | `clips/` | One rendered draft and final video per scene |
 | `logs/` | Timings and render logs of every run |
@@ -84,8 +84,8 @@ Check the video against the paper before relying on it.
 | `├── SKILL.md` | Workflow the agent follows |
 | `├── references/` | Setup notes, teaching and quality rules, and visual, animation, rendering, performance, preflight and logging references, read when needed |
 | `├── templates/` | Lesson plan, shared visual module that each job copies, and three short example scenes |
-| `├── examples/` | Complete lesson plan for "Attention Is All You Need" with two scenes, and short plans for other papers |
-| `├── scripts/lesson.py` | Checks the structure of a lesson plan (standard library only) |
+| `├── examples/` | Complete lesson plan for "Attention Is All You Need" with two scenes, a plan for Raft, and a sketch for a mathematical paper |
+| `├── scripts/lesson.py` | Checks the structure of a lesson plan, and lists where scene code names the official terms (standard library only) |
 | `├── scripts/video.py` | Helper with `fetch`, `frames`, `boundaries` and `merge` commands (standard library only) |
 | `├── scripts/render.py` | Renders changed scenes and reuses valid clips (standard library only) |
 | `├── scripts/preflight.py` | Checks scene code before a render, with the installed Manim as reference |

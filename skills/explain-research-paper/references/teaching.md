@@ -1,15 +1,39 @@
 # Plan a lesson that teaches
 
-The goal is that a viewer can explain the mechanism after the video. A summary of the paper does not do that. Plan in `lesson.md`, with the structure of `templates/lesson.md`. Complete the plan before you write scenes. `examples/attention/lesson.md` is a full example, and `examples/other-papers.md` shows two other kinds of papers.
+The goal is that a viewer can explain the mechanism after the video, name it as the paper does, and say what the paper contributed. An explanation of the general topic does not do that, and a summary of the paper does not either. Plan in `lesson.md`, with the structure of `templates/lesson.md`. Complete the plan before you write scenes. `examples/attention/lesson.md` is a full example, `examples/raft/lesson.md` a plan for a systems paper, and `examples/other-papers.md` sketches a mathematical one.
+
+## Three layers
+
+Each central mechanism needs all three, in the video and not only in the plan:
+
+1. **Intuition:** why it is useful, on the running example.
+2. **Technical:** its official name, its definition, and its equation, rule or theorem.
+3. **Research:** what existed before, what this paper adds, and what supports it.
+
+The usual path is: problem, intuition, official name, mechanism, formal definition, result on the example, role in the paper, benefit or cost. Change the order if it teaches better, but do not leave out the name or the role in the paper. "One server decides the order" can motivate leader election. It cannot replace the term.
 
 ## Find the story
 
-1. **Understand** the paper: the problem, the mechanism, the evidence and the limits. Note the page, section, equation, figure or table of each claim that you will use.
+1. **Understand** the paper: the problem, the earlier approaches and their real limits, the mechanism, the evidence and the limits. Note the page, section, equation, figure or table of each claim that you will use.
 2. **Viewer.** Default: a technical person with basic programming and mathematics who has not read the paper. Write what this person knows, and what you must explain. Explain only what the contribution needs.
 3. **Central question.** One question that the contribution answers, in words that the viewer understands before the video. "How does the Transformer work?" is a title. "How can a word use the other words that matter, without reading them one after the other?" is a question. The end must answer it. Remove scenes that do not help to answer it.
 4. **Concepts.** List what the viewer must understand, each with the concepts that it needs. Teach in this order. It is usually not the order of the paper.
 5. **Running example.** One example that is small enough to see completely and that shows the real mechanism. Use it in all scenes, and let it grow. A second example needs a reason.
 6. **Visual vocabulary.** For each important thing: one look, one color, one symbol, in all scenes. Never use one color for two meanings.
+
+## Contributions and terms
+
+**Contributions.** List what the paper contributes, each with the problem, the earlier approach, the proposal, the source, the evidence and its scenes. Mark each as `new`, `adapted` (a known mechanism with a change) or `adopted` (taken over). Most papers build on known parts: do not say or suggest that the authors invented them. Do not make the novelty larger than the paper claims.
+
+**Terms.** List the official terms with the words of the paper, and never invent another name.
+
+- `essential`: the contribution cannot be explained without it. The scene shows the name when the mechanism becomes clear, connects it to its picture, and says or shows what it means.
+- `supporting`: a part of the approach. Its name is visible, for example as a label in the diagram, with a few words if needed.
+- `background`: known to the viewer, or needed only in passing.
+
+Introduce a term as a short label, an annotation of the formula, or a caption: "This is leader election." Use the term afterwards, also in later scenes. Everyday words are good for the first moment, but the official word must follow in the same scene and then stay. Do not make a glossary: no list of terms, no definition before its motivation, no title card in each scene, and no pause in a running calculation only to show a name.
+
+**The paper on the screen.** The first scene shows the title, the authors in short form and the year for a few seconds, and then the problem. It also says what kind of answer the paper proposes. Name each scene in the plan by its technical subject, if useful together with its question.
 
 Choose the form that fits the subject: vectors and transformations, the execution of an algorithm step by step, messages and states over time, a proof that builds a figure, or a comparison of measurements. Do not force every paper into arrows and matrices.
 
@@ -30,18 +54,21 @@ For the core contribution, cover what it does, how it works, why it is needed, w
 
 - First the operation on visible objects, then its symbol. A viewer must never see a formula with symbols that have no meaning yet.
 - Build a formula term by term, at the moment when the picture does that step. Transform the old formula into the new one.
+- End with the formula of the paper in its own notation, also if the scene began with a simpler one. Show how the simple symbols become the official ones, what each symbol stands for, its dimensions, and what the result means.
+- An algorithm has a precise rule, and a theorem has a statement with its assumptions. Treat them in the same way as a formula.
 - Change one input and show what follows. "What if this value were larger?" teaches more than a definition.
 - Show large architectures at the end, assembled from parts that the viewer knows.
 
-**Numbers:** put the inputs of the example into `scenes/example.py` and calculate everything else there with NumPy. All scenes import these names. Never type a derived number. Check dimensions, and use the same rounding everywhere. Say in the video that the numbers are invented.
+**Numbers:** put the inputs of the example into `scenes/example.py` and calculate everything else there with NumPy. All scenes import these names. Never type a derived number. Check dimensions, and use the same rounding everywhere. Say in the video that the numbers are invented, and show once how the example relates to the real system, for example "here 4 numbers, in the paper 64". Take the real configuration only from the paper.
 
 ## Beats
 
-A scene is a sequence of beats. Each beat has one visual action and one insight, and creates the reason for the next beat. "Show a heading, show a sentence, remove it" is not a beat. If a caption can be deleted because the picture already says it, delete it. If a caption explains something that the picture could show, change the picture.
+A scene is a sequence of beats. Each beat has one visual action and one insight, and creates the reason for the next beat. "Show a heading, show a sentence, remove it" is not a beat. If a caption can be deleted because the picture already says it, delete it, but not if it introduces an official term or the role in the paper. If a caption explains something that the picture could show, change the picture.
 
 - Prefer short captions and real questions. Leave a question open for a moment before the picture answers it.
 - Introduce one new thing at a time. Keep what the viewer still needs, and remove what is finished.
 - Do not add a heading to every scene. Use one only if the viewer would lose orientation.
+- Connect each central mechanism to the paper once: a small source note ("Equation 1"), its place in the architecture, or a comparison with the earlier approach.
 - Give more time to difficult steps. Do not aim at a fixed length.
 
 ## Continuity between scenes
@@ -57,9 +84,15 @@ Each scene is a separate clip, but the viewer sees one video. Write for each sce
 
 ## Evidence and limits
 
-For each result: what was measured, why it matters, what it is compared with, how large the difference is, and what it does not prove. Use exact values from the paper, and only results that help to answer the central question.
+For each result, in the video: the task, the metric, what it is compared with, the values and the conditions that matter, then what it shows for the claim of the paper. In the plan also: how large the difference is, and what it does not prove. Use exact values from the paper, and only results that help to answer the central question. Do not compare values from different test sets or settings.
 
 Separate what the authors say, what follows from the mechanism, and later knowledge from other sources. Mark the last two in the plan. Do not add general limits to complete a list.
+
+## Closing
+
+If the paper proposes a system, assemble its real parts under their official names. Do not merge different parts into one box. A part that needs no explanation still gets its label.
+
+The end answers the central question with the official terms: the problem, the proposal, how it works, the evidence, and what remains open. One picture that the viewer knows and two or three captions are sufficient. Do not end with a general phrase about importance.
 
 ## Review the plan once
 
@@ -71,8 +104,11 @@ Then read the plan as the viewer, one time, and correct what fails:
 - Does each mechanism solve a problem that the viewer has already seen?
 - Is every symbol defined before it is used, and connected to something visible?
 - Does the example stay the same, and are its numbers calculated?
-- Would the story still be clear with half of the captions?
+- Would the picture still be clear with half of the captions, not counting those that name a term?
 - Does each scene end with a reason for the next one?
 - Does every claim have a source, and is every invented example marked?
+- Does the viewer see which paper this is, what existed before, and what is new?
+- Does each essential term have a scene that shows its name, and does each central mechanism reach its formal definition?
+- Could the viewer now open the paper and recognize its terms and its main equation, algorithm or theorem?
 
 Then write the scenes. Do not repeat the review to make the plan perfect.

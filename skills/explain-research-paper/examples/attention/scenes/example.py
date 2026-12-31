@@ -8,7 +8,8 @@ V = np.array([[0.4, 1.2], [2, 2], [4, 0]])  # First number: like an animal. Seco
 V_BROKE = np.array([0, 4])  # The value of "broke", which replaces "flew". Its key is the same.
 
 ASKING = 1  # The word "bat".
-D_K = K.shape[1]
+D_K, D_V = K.shape[1], V.shape[1]
+PAPER_D_K = PAPER_D_V = 64  # Sizes of the paper, for each of its 8 heads: p. 5, Section 3.2.2.
 
 
 def softmax(scores):

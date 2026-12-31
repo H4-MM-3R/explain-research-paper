@@ -1,25 +1,13 @@
-# Short plans for other kinds of papers
+# A short plan for a mathematical paper
 
-These sketches show how the same planning fits other subjects. They are written from general knowledge, not from the papers. Before you use one, check every claim against its paper and add the sources.
-
-## A distributed system: Raft ("In Search of an Understandable Consensus Algorithm", Ongaro and Ousterhout, 2014)
-
-- **Central question:** How can several computers agree on one list of commands, although any of them can stop at any time?
-- **Viewer:** knows servers and messages. Needs an explanation of majority, term and log.
-- **Concepts:** `copies` → `disagreement` → `majority` → `leader` → `term` → `log-replication` → `commit`
-- **Running example:** five servers that store one value, x. The same five servers, in the same places, receive the commands x=1, x=2, x=3 in all scenes.
-- **Form:** a timeline of states and messages. No vectors. Each server is a row, its log grows to the right, and messages move between the rows.
-- **Vocabulary:** server (row), log entry (box with its term as a number and a color), message (moving dot), leader (marked row), stopped server (gray row), commit line (vertical line through the logs).
-- **Simple idea that fails:** each server accepts commands from everyone. Two commands cross, and two servers have different lists. The viewer sees the first different box.
-- **Mechanism:** one leader decides the order. It stops, and nobody decides. The others elect a new one, and only a majority can do that. Two majorities of five always share one server: show this by overlapping both groups.
-- **Change one input:** three of five servers stop. Nothing is committed any more. The system waits instead of giving a wrong answer.
-- **Evidence:** the user study on understandability and the measured election times. Say what was measured, and that it does not show higher speed than other algorithms.
-- **Limits:** needs a majority, and all commands go through one leader. Servers that lie are not covered.
-- **Boundary example:** scene 2 ends with five rows, one gray leader and logs of different length. Scene 3 starts with this picture and asks who may lead now.
+`raft/lesson.md` is a complete plan for a systems paper, with sources. This sketch shows how the same planning fits a proof. It is written from general knowledge, not from the paper. Before you use it, check every claim against the paper and add the sources.
 
 ## A mathematical result: random projection (Johnson and Lindenstrauss, 1984)
 
 - **Central question:** How can points from a space with thousands of dimensions keep their distances in a much smaller space, if the directions are chosen at random?
+- **On the screen:** the paper, and its result as a lemma, not as a system or an experiment.
+- **Contribution and terms:** the lemma is the contribution. Essential terms: random projection, distortion, the Johnson-Lindenstrauss lemma. Projection and distance are background.
+- **Formal core:** the statement of the lemma with its assumptions: any n points, allowed distortion ε, a number of dimensions that grows with log(n)/ε². The scene shows what n, ε and the dimension are in the picture before it shows the statement.
 - **Viewer:** knows distance and projection to a line. Needs an explanation of concentration: averages of many random numbers hardly vary.
 - **Concepts:** `distance` → `projection` → `one-direction-fails` → `average` → `concentration` → `all-pairs`
 - **Running example:** the same six points, and one pair of them with a marked distance.

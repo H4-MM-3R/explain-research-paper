@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,11 @@ HAS_MANIM = importlib.util.find_spec('manim') is not None
 PLAN = '''# Lesson: test
 ## Source
 - Paper: x
+- On screen: x, scene 01
+## Research problem
+x
+## Contributions
+- `C1` (new) Sum. Problem: x. Before: x. Proposes: x. Source: p. 1. Scenes: 01, 02
 ## Viewer
 - Knows: x
 ## Central question
@@ -27,7 +33,15 @@ Why?
 ## Concepts
 1. `sum`: a. Needs: nothing.
 2. `mean`: b. Needs: `sum`.
+## Terms
+| Term | Role | Meaning | Scene |
+| --- | --- | --- | --- |
+| Partial Sum | essential | a | 01 |
+| Mean value | supporting | b | 02 |
+| Number | background | c | - |
 ## Running example
+x
+## Formal core
 x
 ## Visual vocabulary
 | ID | Stands for |
@@ -39,6 +53,7 @@ x
 ## Scenes
 ### Scene 01: Add
 - Purpose: x
+- Paper: x
 - Teaches: `sum`
 - Incoming: nothing
 - Beats:
@@ -49,6 +64,7 @@ x
 - Next: x
 ### Scene 02: Divide
 - Purpose: x
+- Paper: x
 - Teaches: `mean`
 - Incoming: `dots`
 - Beats:
@@ -61,6 +77,8 @@ x
 x
 ## Limits
 x
+## Recap
+x
 '''
 
 
@@ -71,7 +89,8 @@ class StructureTest(unittest.TestCase):
 
     def test_complete_plan(self):
         self.assertEqual(lesson.check(PLAN), [])
-        self.assertEqual(lesson.check((EXAMPLE / 'lesson.md').read_text()), [])
+        for name in ('attention', 'raft'):  # A neural network and a distributed system.
+            self.assertEqual(lesson.check((SKILL / 'examples' / name / 'lesson.md').read_text()), [])
 
     def test_template_has_every_part_but_is_not_a_plan(self):
         problems = lesson.check((SKILL / 'templates/lesson.md').read_text())
@@ -85,9 +104,47 @@ class StructureTest(unittest.TestCase):
         self.assertIn('There are no scenes', lesson.check('# Old lesson\n## 01 One word\n- text\n'))
 
     def test_scene_numbers(self):
-        self.assert_problem('### Scene 02', '### Scene 01', 'Scene 01 is not after the scene above it, or its number is used twice')
+        self.assert_problem('### Scene 02', '### Scene 01', 'Scene 01 is not after the scene above it, or its number is used twice',
+                            'Contribution `C1` names scene 02, which does not exist', 'Term "Mean value" names scene 02, which does not exist')
         self.assert_problem('### Scene 02', '### Second', 'Scene heading needs a number, such as "Scene 01: ...": Second: Divide',
+                            'Contribution `C1` names scene 02, which does not exist', 'Term "Mean value" names scene 02, which does not exist',
                             'No scene teaches `mean`', 'No scene uses `bar` of the visual vocabulary')
+
+    def test_contributions_and_terms(self):
+        self.assert_problem('- On screen: x, scene 01\n', '', 'Source has no "On screen:": the video must name the paper')
+        self.assert_problem('(new)', '(great)', 'Contribution `C1` must be (new), (adapted) or (adopted)')
+        self.assert_problem('Before: x. ', '', 'Contribution `C1` has no "Before:"')
+        self.assert_problem('Scenes: 01, 02', 'Scenes: 01, 07', 'Contribution `C1` names scene 07, which does not exist')
+        self.assert_problem('| b | 02 |', '| b | - |', 'Term "Mean value" has no scene that shows it')
+        self.assert_problem('| essential |', '| main |', 'Terms needs at least one essential term', 'Term "Partial Sum" needs a role: essential, supporting, background')
+
+    def test_older_plan_only_needs_the_new_sections(self):
+        old = PLAN
+        for name in ('Research problem', 'Contributions', 'Terms', 'Formal core', 'Recap'):
+            old = re.sub(rf'## {name}\n.*?(?=^## |\Z)', '', old, flags=re.M | re.S)
+        old = old.replace('- Paper: x\n', '').replace('- On screen: x, scene 01\n', '- Paper: x\n')
+        self.assertEqual(lesson.check(old), [f'Section "{s}" is missing or empty' for s in ('Research problem', 'Contributions', 'Terms', 'Formal core', 'Recap')])
+
+    def test_terms_in_the_scene_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / 'common.py').write_text('NAME = "mean <b>value</b>"\n')
+            scene = folder / 's01.py'
+            for code, expected in (('make_text("The partial-sums grow")', 'in the text of s01.py:3'),  # Case, hyphen and plural do not matter.
+                                   ('check_layout(self, "partial sum", labels={"partial sum": x})', 'not found'),
+                                   ('partial_sum = parts["partial sum"]', 'not found'), ('"""Partial sum"""', 'not found')):
+                scene.write_text(f'class Scene01(Explainer):\n    def construct(self):\n        {code}\n')
+                first, second = lesson.coverage(PLAN, folder)
+                self.assertTrue(first.startswith(f'Partial Sum (scene 01, essential): {expected}'), first)
+                self.assertEqual(second, 'Mean value (scene 02, supporting): the scene has no code')
+            (folder / 's02.py').write_text('class Scene02(Explainer):\n    pass\n')
+            self.assertIn('in the text of common.py:1', lesson.coverage(PLAN, folder)[1])
+
+    def test_example_scenes_name_their_essential_terms(self):
+        lines = lesson.coverage((EXAMPLE / 'lesson.md').read_text(), EXAMPLE / 'scenes')
+        shown = [line for line in lines if re.search(r'scene 0[23]', line)]
+        self.assertEqual(len(shown), 7)
+        self.assertFalse([line for line in shown if 'in the text of' not in line], shown)
 
     def test_order_of_concepts(self):
         self.assert_problem('a. Needs: nothing', 'a. Needs: `mean`', 'Concept `sum` needs `mean`, which is not above it', 'Scene 01 teaches `sum` before `mean`')
@@ -121,6 +178,7 @@ class NumbersTest(unittest.TestCase):
         query, keys, values = example.Q[example.ASKING].tolist(), example.K.tolist(), example.V.tolist()
         self.assertEqual({len(query), *map(len, keys)}, {example.D_K})
         scores = [sum(q * k for q, k in zip(query, key)) for key in keys]
+        self.assertEqual((example.D_V, example.PAPER_D_K, example.PAPER_D_V), (len(values[0]), 64, 64))
         self.assertEqual((scores, example.SCORES.tolist()), ([0, 2, 6], [0, 2, 6]))
         for divisor, weights, shown in ((1, example.RAW_WEIGHTS, ['0.00', '0.02', '0.98']), (math.sqrt(4), example.WEIGHTS, ['0.04', '0.11', '0.84'])):
             powers = [math.exp(s / divisor) for s in scores]

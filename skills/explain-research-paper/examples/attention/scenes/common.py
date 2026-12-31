@@ -55,13 +55,18 @@ def meaning(point=V[ASKING]):
 
 
 def query():
-    return VGroup(cells(Q[ASKING], ASK).move_to([KEY_X, 2.15, 0]), make_text("bat asks", 20, ASK).move_to([WORD_X, 2.15, 0]))
+    return VGroup(cells(Q[ASKING], ASK).move_to([KEY_X, 2.15, 0]), make_label("query q", [WORD_X, 2.15, 0], 20, ASK))
 
 
 def keys():
     return VGroup(*[cells(k, LABEL).move_to([KEY_X, y, 0]) for k, y in zip(K, ROWS)])
 
 
+def names():
+    """The official names of the vectors, each beside its picture. The name of the query is part of query()."""
+    return VGroup(make_label("keys k", [KEY_X, -1.35, 0], 20, LABEL), make_label("values v", [5.3, -0.6, 0], 20, OFFER))
+
+
 def question_and_labels():
     """The end of scene 02 and the start of scene 03."""
-    return {"words": words(), "plane": plane(), "values": values(), "meaning": meaning(), "query": query(), "keys": keys()}
+    return {"words": words(), "plane": plane(), "values": values(), "meaning": meaning(), "query": query(), "keys": keys(), "names": names()}
