@@ -112,6 +112,8 @@ Before reuse, the clip must exist, be readable, have the expected size and frame
 
 Reasons for a render: `no_manifest_entry`, `source_changed`, `dependency_changed`, `dependency_resolution_uncertain`, `render_config_changed`, `renderer_version_changed`, `fingerprint_changed`, `artifact_missing`, `artifact_invalid`, `previous_attempt_failed` (failed or interrupted), `forced_render`, `unsupported_manifest_version`, `manifest_unreadable`. An unusable manifest is kept as a `.bak` file.
 
+A clip is also not used if a scene reports a layout error. See `visual.md`.
+
 ### Dependencies
 
 The script reads the code without running it. It follows local imports, including relative and indirect imports and imports in functions. It adds every local file whose path is a text constant in the code.

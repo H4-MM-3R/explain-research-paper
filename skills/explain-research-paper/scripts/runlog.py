@@ -758,6 +758,19 @@ def cache_summary(operations, events, stage):
         'estimated_avoided_render_ms': total(h.get('render_ms') for h in hits)}
 
 
+def layout_summary(operations):
+    """Collect the layout checks of the latest render of each scene. They ran inside the render, so their time is part of it."""
+    latest = {op['scene_id']: op for op in operations if op['stage'] in RENDER_STAGES and 'layout_checkpoints' in op['metadata']}
+    if not latest:
+        return None
+    found = [op['metadata'] for op in latest.values()]
+    return {
+        'scenes': len(latest), 'checkpoints': sum(m['layout_checkpoints'] for m in found), 'errors': sum(m['layout_errors'] for m in found),
+        'warnings': sum(m['layout_warnings'] for m in found), 'ms': total(m['layout_ms'] for m in found),
+        'findings': [{'scene_id': scene, 'log_path': op['log_path'], **f} for scene, op in sorted(latest.items())
+                     for f in op['metadata'].get('layout_findings', ())]}
+
+
 def render_performance(operations, events, stage):
     """Describe how render.py used its workers. All values are measured, except the reasons of the scheduler."""
     renders = [op for op in operations if op['stage'] == stage and op['end']]
@@ -854,7 +867,7 @@ def summarize(run):
             'output_bytes': output.get('output_bytes'), 'output_duration_s': output.get('duration_s'),
             'invalid_records': len(invalid), 'environment': run_op['metadata'] if run_op else {}},
         'stages': stages, 'stage_overlaps': overlaps, 'scenes': scenes, 'merge': merge_summary(operations, steps),
-        'preflight': preflight_summary(operations, events),
+        'preflight': preflight_summary(operations, events), 'layout': layout_summary(operations),
         'render_cache': {stage: cache_summary(operations, events, stage) for stage in RENDER_STAGES},
         'render_performance': {stage: render_performance(operations, events, stage) for stage in RENDER_STAGES},
         'bottlenecks': {
@@ -938,6 +951,13 @@ def to_markdown(summary):
         lines += [f"- Scene {d['scene_id']} attempt {d['attempt']}: {d['severity']} {d['code']}, {d['file']}:{d['line']}, "
                   + (f"{d['object_type'] + '.' if d['object_type'] and d['code'] == 'MANIM_UNKNOWN_METHOD' else ''}{d['symbol']}, " if d['symbol'] else '')
                   + f"log {d['log_path']}" for d in checks['diagnostics']] + ['']
+    layout = summary['layout']
+    if layout:
+        lines += ['## Layout diagnostics', '', 'The latest render of each scene. No warning does not prove a good layout: inspect the frames.', '',
+                  f"- {layout['scenes']} scene(s), {layout['checkpoints']} checkpoint(s), {layout['errors']} error(s), {layout['warnings']} "
+                  f"warning(s), {layout['ms']:.0f} ms inside the renders"]
+        lines += [f"- Scene {f['scene_id']}, {f['checkpoint']}" + ('' if f['time_s'] is None else f" at {f['time_s']:.1f} s")
+                  + f": {f['severity']} {f['code']}. {f['message']}" for f in layout['findings']] + ['']
     caches = {stage: c for stage, c in summary['render_cache'].items() if c}
     if caches:
         lines += ['## Clip reuse', '', 'Avoided work is an estimate: the earlier render times of the reused clips.', '']

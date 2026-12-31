@@ -251,6 +251,41 @@ def fingerprint(inputs):
     return 'sha256:' + hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
+# --- Layout diagnostics ----------------------------------------------------------------
+
+def layout_results(log):
+    """Read the layout lines that a scene printed with visual.py. Scene code can print anything, so check types and limit sizes."""
+    checkpoints, findings, spent = 0, [], 0.0
+    for line in log.splitlines():
+        if not line.startswith('[layout] ') or len(line) > 100_000:
+            continue
+        try:
+            data = json.loads(line[9:])
+            name, ms, at = str(data['checkpoint'])[:80], float(data['ms']), data['time']
+            entries = [{
+                'severity': 'error' if f['severity'] == 'error' else 'warning', 'code': re.sub(r'[^A-Z_]', '', str(f['code']))[:60],
+                'message': str(f['message'])[:300], 'objects': [str(o)[:60] for o in f['objects'][:4]], 'role': f['role'] and str(f['role'])[:20],
+                'measured': json.loads(json.dumps(f['measured'])[:500]), 'checkpoint': name,
+                'time_s': float(at) if isinstance(at, (int, float)) else None} for f in data['findings'][:50]]
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            continue
+        checkpoints += at is not None  # Helpers report without a scene, and are not checkpoints.
+        spent += ms if 0 <= ms < 1e6 else 0
+        findings += entries
+    if not checkpoints and not findings:
+        return {}
+    unique = list({json.dumps([f[k] for k in ('code', 'checkpoint', 'objects', 'message')]): f for f in findings}.values())
+    return {'layout_checkpoints': checkpoints, 'layout_errors': sum(f['severity'] == 'error' for f in unique),
+            'layout_warnings': sum(f['severity'] == 'warning' for f in unique), 'layout_codes': sorted({f['code'] for f in unique})[:20],
+            'layout_ms': round(spent, 1), 'layout_findings': sorted(unique, key=lambda f: f['severity'])[:20]}
+
+
+def show_layout(scene, layout):
+    for f in layout.get('layout_findings', ()):
+        at = '' if f['time_s'] is None else f', {f["time_s"]:.1f} s'
+        print(f'{f["severity"].upper()} {f["code"]}\n  Scene {scene}, checkpoint {f["checkpoint"]}{at}\n  {f["message"]}', flush=True)
+
+
 # --- Manifest -------------------------------------------------------------------
 
 class Manifest:
@@ -418,7 +453,7 @@ class Coordinator:
                         'cache_status': 'hit' if entry else 'miss', 'uncertain_dependencies': inputs['uncertain'],
                         'cache_validation_ms': round((time.monotonic() - began) * 1000)}
             if entry:
-                metadata.update({k: entry.get(k) for k in ('clip_path', 'render_ms')}, producing_run_id=entry.get('run_id'))
+                metadata.update({k: entry.get(k) for k in ('clip_path', 'render_ms', 'layout_warnings')}, producing_run_id=entry.get('run_id'))
                 self.run.append(stage=self.stage, event='skipped', status='skipped', scene_id=scene, metadata=metadata)
                 print(f'{scene}: reused {entry["clip_path"]}')
                 lock.close()
@@ -500,7 +535,10 @@ class Coordinator:
 
     def finish_runtime_check(self, work):
         work['media'].cleanup()
-        return work['process'].returncode == 0
+        logs = sorted((self.run.dir / 'preflight' / work['scene']).glob('attempt-*.log'))
+        layout = layout_results(logs[-1].read_text(encoding='utf-8', errors='replace')) if logs else {}
+        show_layout(work['scene'], layout)
+        return work['process'].returncode == 0 and not layout.get('layout_errors')
 
     def start(self, work):
         """Start Manim through the logging wrapper."""
@@ -539,15 +577,21 @@ class Coordinator:
         ended = next((e for e in events if e['event'] in ('finish', 'error')), None)
         now = runlog.format_time(datetime.now(timezone.utc))
         error = None if code == 0 else f'exit code {code}'
+        log = (self.run.dir / ended['log_path']).read_text(encoding='utf-8', errors='replace') if ended else ''
+        layout = layout_results(log)
+        show_layout(scene, layout)
+        if error and layout:
+            self.run.append(stage=self.stage, event='metric', scene_id=scene, operation_id=work['operation'], metadata=layout)
         if not error:
             usage = work['usage'].result()
-            metadata, began = {'output_validation': 'passed', **usage}, time.monotonic()
-            log = (self.run.dir / ended['log_path']).read_text(encoding='utf-8', errors='replace')
+            metadata, began = {'output_validation': 'passed', **usage, **layout}, time.monotonic()
             played = re.findall(r'Played (\d+) animations', log)
             metadata.update(manim_animations=int(played[-1]) if played else None,
                             manim_cached_animations=len(re.findall(r'Using cached data', log)) if work['cached'] else None)
             try:
                 duration = check_clip(work['output'], inputs['render'])
+                if layout.get('layout_errors'):
+                    raise video.ValidationError(f'{layout["layout_errors"]} layout error(s), see the messages above')
                 if fingerprint(self.inputs(scene)[0]) != fingerprint(inputs):
                     raise video.ValidationError('inputs changed during the render')
                 digest = sha256(work['output'])
@@ -559,6 +603,7 @@ class Coordinator:
                          'clip_path': clip.relative_to(self.job).as_posix(), 'clip_sha256': digest,
                          'duration_seconds': duration, **inputs['render'], 'source_dependencies': sorted(inputs['files']),
                          'completed_at': now, 'run_id': self.run.id, 'render_ms': ended['elapsed_ms'],
+                         'layout_warnings': layout.get('layout_warnings'),
                          'peak_process_rss_bytes': usage['peak_process_rss_bytes'],
                          'manim_cache': fingerprint(inputs) if work['cached'] else None}
                 self.manifest.update(scene, self.profile, lambda _: entry)

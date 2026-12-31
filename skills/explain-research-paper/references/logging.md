@@ -162,6 +162,8 @@ The time of a check is never part of a render. "Manim renders prevented" is a co
 
 `performance.md` explains these values.
 
+If a scene uses `check_layout`, the `metric` event after its render has `layout_checkpoints`, `layout_errors`, `layout_warnings`, `layout_codes`, `layout_ms` and `layout_findings` (at most 20). The scene prints them as `[layout]` lines, and the attempt log has all of them. This work is inside the render, so its time is part of the render. A layout error makes the render `validation_failed`. Layout checks are not `visual_qa`.
+
 `cache_validation_ms` is the time to calculate the fingerprint and check the clip. "Avoided work" in the summary is an estimate from earlier render times, not a measured saving.
 
 `cache_config` is the setting of Manim's own cache: `enabled` or `disabled`. `cache_config_reason` is `default` (off), `requested` (`--manim-cache`) or `stateful_scene` (requested, but off because of random numbers or `dt` updaters). `manim_cached_animations` counts the reuse messages in Manim's log. Token counts are not recorded.
