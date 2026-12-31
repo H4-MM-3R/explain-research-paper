@@ -82,9 +82,11 @@ Check the video against the paper before relying on it.
 | --- | --- |
 | `skills/explain-research-paper/` | The skill |
 | `├── SKILL.md` | Workflow the agent follows |
-| `├── references/` | Setup notes, quality rules and visual, animation, rendering, performance, preflight and logging references, read when needed |
-| `├── templates/` | Shared visual module that each job copies, and three short example scenes |
-| `├── scripts/video.py` | Helper with `fetch`, `frames`, and `merge` commands (standard library only) |
+| `├── references/` | Setup notes, teaching and quality rules, and visual, animation, rendering, performance, preflight and logging references, read when needed |
+| `├── templates/` | Lesson plan, shared visual module that each job copies, and three short example scenes |
+| `├── examples/` | Complete lesson plan for "Attention Is All You Need" with two scenes, and short plans for other papers |
+| `├── scripts/lesson.py` | Checks the structure of a lesson plan (standard library only) |
+| `├── scripts/video.py` | Helper with `fetch`, `frames`, `boundaries` and `merge` commands (standard library only) |
 | `├── scripts/render.py` | Renders changed scenes and reuses valid clips (standard library only) |
 | `├── scripts/preflight.py` | Checks scene code before a render, with the installed Manim as reference |
 | `├── scripts/resources.py` | Finds the CPU and memory limits that decide how many scenes render at once |

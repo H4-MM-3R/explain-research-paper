@@ -11,7 +11,7 @@ import time
 from manim import *
 import numpy as np
 
-VISUAL_VERSION = 2
+VISUAL_VERSION = 3
 
 # Defaults for all scenes. common.py can change them with configure().
 STYLE = {
@@ -166,14 +166,17 @@ def make_caption(string, region=None, size=None, lines=2, background=False):
     if parts is None:
         parts = _wrap(string, region.width, size, len(string.split())) or [string]
         problem = f"The caption needs {len(parts)} lines, more than {lines}. Use a shorter sentence or two captions."
-    result = VGroup(*[make_text(p, size) for p in parts]).arrange(DOWN, buff=0.14)
+    result = VGroup(*[make_text(p, size) for p in parts])
+    for i, line in enumerate(result):  # Lines stand on fixed heights, so captions do not jump if their letters change.
+        baseline = np.median([m.get_bottom()[1] for m in line.family_members_with_points()])
+        line.move_to([region.center[0], line.get_y(), 0]).shift(UP * (region.bottom + size * (0.004 + 0.0175 * (len(parts) - 1 - i)) - baseline))
     if result.width > region.width + 0.05:
         problem = "A line of the caption is wider than its region. Use shorter words or a smaller size."
     if background:
         result.add_to_back(BackgroundRectangle(result, color=STYLE["background"], fill_opacity=0.85, buff=0.1))
     if problem:
         _report(None, "caption", [_finding("warning", "LAYOUT_CAPTION_TOO_LONG", problem, text=string[:60])])
-    return place(result, region, DOWN)  # The last line always has the same height, so captions do not jump.
+    return result
 
 
 def reading_time(string):
@@ -204,6 +207,14 @@ class Explainer(Scene):
         self.caption_until = self.time + reading_time(string)
         if animations:
             self.play(*animations, run_time=run_time)
+
+    def hand_over(self):
+        """End a scene that the next one continues: remove only the caption. The next scene starts with the same objects."""
+        self.hold()
+        if self.caption is not None:
+            self.play(FadeOut(self.caption), run_time=0.25)
+            self.caption = None
+        self.wait(0.25, frozen_frame=True)
 
 
 # --- Mathematical objects ---------------------------------------------------------
@@ -321,7 +332,7 @@ def follow(mobject, update, *trackers):
             last[0] = now
             update(m)
 
-    updater.from_follow = True
+    updater.from_follow = lambda: [t.get_value() for t in trackers] == last[0]
     return mobject.add_updater(updater, call_updater=True)
 
 
@@ -329,7 +340,10 @@ def release(*mobjects):
     """End follow() for objects and their parts. Other updaters stay. Until then, Manim draws the object and all above it in every frame."""
     for mobject in mobjects:
         for part in mobject.get_family():
-            for updater in [u for u in part.updaters if getattr(u, "from_follow", False)]:
+            for updater in [u for u in part.updaters if getattr(u, "from_follow", None)]:
+                if not updater.from_follow():  # Manim updates only objects in the scene. Parts of a group are not sufficient.
+                    _report(None, "release", [_finding("warning", "FOLLOW_MISSED_CHANGES", "An object did not follow its tracker, so the video "
+                                              "shows old values. Add the object itself to the scene, for example self.add(group).")])
                 part.remove_updater(updater)
 
 

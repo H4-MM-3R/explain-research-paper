@@ -65,6 +65,22 @@ def frames(video, output):
     print(output)
 
 
+def boundaries(source, output):
+    """Save one image for each pair of clips: the last frame of a clip beside the first frame of the next one."""
+    clips = sorted(source.glob('*.mp4'))
+    if len(clips) < 2:
+        raise MergeError(f'Boundaries need at least two clips; found {len(clips)} in {source}')
+    output.mkdir(parents=True, exist_ok=True)
+    for before, after in zip(clips, clips[1:]):
+        target = output / f'boundary-{before.stem}-{after.stem}.png'
+        with tempfile.TemporaryDirectory() as tmp:
+            last = Path(tmp) / 'last.png'
+            run(['ffmpeg', '-v', 'error', '-y', '-sseof', '-0.5', '-i', str(before), '-update', '1', str(last)])
+            run(['ffmpeg', '-v', 'error', '-y', '-i', str(last), '-i', str(after), '-filter_complex',
+                 '[0]scale=960:-2[a];[1]scale=960:-2[b];[a][b]hstack', '-frames:v', '1', str(target)])
+        print(target)
+
+
 class MergeError(Exception):
     """The clips cannot be merged."""
 
@@ -293,13 +309,14 @@ def merge(source, output):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
-    for name in ('fetch', 'frames', 'merge'):
+    for name in ('fetch', 'frames', 'boundaries', 'merge'):
         p = sub.add_parser(name)
         p.add_argument('source')
         p.add_argument('output', type=Path)
     args = parser.parse_args(argv)
     try:
-        {'fetch': fetch, 'frames': lambda s, o: frames(Path(s), o), 'merge': lambda s, o: merge(Path(s), o)}[args.command](args.source, args.output)
+        {'fetch': fetch, 'frames': lambda s, o: frames(Path(s), o), 'boundaries': lambda s, o: boundaries(Path(s), o),
+         'merge': lambda s, o: merge(Path(s), o)}[args.command](args.source, args.output)
     except subprocess.CalledProcessError as e:
         parser.exit(1, (e.stderr or str(e)) + '\n')
     except MergeError as e:

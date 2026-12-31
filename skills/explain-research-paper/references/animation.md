@@ -42,6 +42,8 @@ release(dot, value)
 
 If a label follows another object, use a normal updater: `label.add_updater(lambda m: m.next_to(dot, UP))`. Create text and formulas outside the callback.
 
+Add the object itself to the scene. If you follow with a group but add only its parts, Manim never updates it. `release()` reports this as `FOLLOW_MISSED_CHANGES`.
+
 Give `follow()` every tracker that `update` reads. It does not notice other changes.
 
 ## Curves and bars

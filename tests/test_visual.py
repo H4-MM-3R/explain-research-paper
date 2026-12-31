@@ -185,6 +185,35 @@ class AnimationTest(VisualCase):
         dot.update()
         self.assertEqual(dot.get_x(), 2)
 
+    def test_object_outside_the_scene_is_reported(self):
+        tracker, bar = mn.ValueTracker(1), mn.Square()
+        group = v.follow(mn.VGroup(bar), lambda m: m.set_x(tracker.get_value()), tracker)
+        self.assertEqual(self.printed(v.release, group)[1], {})
+        v.follow(group, lambda m: m.set_x(tracker.get_value()), tracker)
+        tracker.set_value(2)  # Only a part of the group is in the scene, so nothing calls the updater.
+        self.assertEqual(self.printed(v.release, group)[1]['layout_codes'], ['FOLLOW_MISSED_CHANGES'])
+
+    def test_hand_over_keeps_the_picture(self):
+        class Demo(v.Explainer):
+            def construct(self):
+                self.dot = mn.Dot()
+                self.add(self.dot)
+                self.say('A sentence.')
+                self.hand_over()
+        with mn.tempconfig({'dry_run': True, 'quality': 'low_quality', 'progress_bar': 'none'}):
+            scene = Demo()
+            scene.render()
+        self.assertEqual(([m for m in scene.mobjects if m.family_members_with_points()], scene.caption), ([scene.dot], None))
+        self.assertGreater(scene.time, 3)
+
+    def test_captions_do_not_jump(self):
+        def baseline(string):
+            return np.median([m.get_bottom()[1] for m in v.make_caption(string)[-1].family_members_with_points()])
+        long = 'A longer sentence (with gaps) that needs two lines because it goes on and on for quite some more words here.'
+        self.assertEqual(len(v.make_caption(long)), 2)
+        self.assertAlmostEqual(baseline('no summer rain'), baseline('jogging (gym, query)'), 2)
+        self.assertAlmostEqual(baseline('no summer rain'), baseline(long), 2)
+
     def test_examples_of_the_guide(self):
         """Run every example, and compare the result with a render that builds the objects again."""
         guide = (SCRIPTS.parent / 'references/animation.md').read_text()
